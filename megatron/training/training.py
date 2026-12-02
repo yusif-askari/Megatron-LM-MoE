@@ -194,7 +194,7 @@ from megatron.core.optimizer.muon_logging import (
     collect_muon_stats,
 )
 from megatron.core.transformer.moe import router_input_logging
-from megatron.core.transformer import activation_norm_logging
+from megatron.core.transformer import activation_norm_logging, glu_stats_logging
 from megatron.core.transformer import output_logit_logging, topk_logit_saving
 from megatron.core.optimizer.router_update_logging import (
     collect_router_update_stats,
@@ -1990,6 +1990,7 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         # Reset diagnostics for every attempt, including reruns of the same step.
         nan_debug_new_step(iteration + 1, model)
         activation_norm_logging.reset_attempt()
+        glu_stats_logging.reset_attempt()
         output_logit_logging.reset_attempt()
         topk_logit_saving.reset_attempt()
         # Set grad to zero.
@@ -2050,6 +2051,8 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         diagnostic_forward_step = forward_step_func
         if activation_norm_logging.is_active():
             diagnostic_forward_step = activation_norm_logging.wrap_forward_step(diagnostic_forward_step)
+        if glu_stats_logging.is_active():
+            diagnostic_forward_step = glu_stats_logging.wrap_forward_step(diagnostic_forward_step)
         if output_logit_logging.is_active():
             diagnostic_forward_step = output_logit_logging.wrap_forward_step(diagnostic_forward_step)
         if topk_logit_saving.is_active():
@@ -3550,6 +3553,20 @@ def train(
                     args._activation_norm_unsupported_warned = True
                 log_activation_norms = False
             activation_norm_logging.set_active(log_activation_norms, args.activation_spike_stats)
+            log_glu_stats = glu_stats_logging.should_log(
+                iteration + 1, args.glu_stats_log_interval
+            )
+            if log_glu_stats and (
+                config.cuda_graph_impl != "none" or config.overlap_moe_expert_parallel_comm
+            ):
+                if not getattr(args, '_glu_stats_unsupported_warned', False):
+                    print_rank_0(
+                        "WARNING: GLU stats logging requires CUDA graphs and "
+                        "MoE EP communication overlap to be disabled; skipping diagnostics."
+                    )
+                    args._glu_stats_unsupported_warned = True
+                log_glu_stats = False
+            glu_stats_logging.set_active(log_glu_stats)
             log_output_logits = output_logit_logging.should_log(
                 iteration + 1, args.output_logit_log_interval
             )
@@ -3763,6 +3780,12 @@ def train(
                 device=torch.device('cuda', torch.cuda.current_device()),
             )
             md_gain_stats = {**(md_gain_stats or {}), **activation_stats}
+        if glu_stats_logging.is_active():
+            glu_stats = glu_stats_logging.collect(
+                args.num_layers,
+                device=torch.device('cuda', torch.cuda.current_device()),
+            )
+            md_gain_stats = {**(md_gain_stats or {}), **glu_stats}
         if output_logit_logging.is_active():
             output_stats = output_logit_logging.collect(
                 device=torch.device('cuda', torch.cuda.current_device()),

@@ -291,6 +291,15 @@ class LoggerConfig:
     logger works in 16 MiB chunks (about 80 MiB of transient workspace) and adds three small
     all-reduces."""
 
+    glu_stats_log_interval: int = 0
+    """Every N steps log per-layer MXFP4 block statistics of the GLU activations of the routed
+    experts, shared expert and dense MLPs (glu_stats/*, see glu_stats_logging.py and
+    docs/glu-stats-logging.md). For h = f(z2) * z1 (fc2 input) and dz2 (gate-input gradient) it
+    logs the per-block kurtosis, the share of blocks with a large max/median, the MXFP4 flush
+    fraction and relative error, and the dead-zone fraction of the slope f'(z2). Set 0 to
+    disable. Training numerics are unchanged. Requires eager execution without expert parallel
+    communication overlap."""
+
     output_logit_log_interval: int = 0
     """Every N steps log primary GPT output-logit/LSE statistics, exact-zero CE loss
     fraction, top1-top2 margin p99.9/max, and final hidden token L2 norm mean/max.

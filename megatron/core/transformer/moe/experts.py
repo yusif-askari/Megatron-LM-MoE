@@ -42,6 +42,7 @@ from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
+from megatron.core.transformer import glu_stats_logging
 from megatron.core.transformer.mlp import (
     MLP,
     MLPSubmodules,
@@ -229,6 +230,9 @@ class TEGroupedMLP(MegatronModule):
         super().__init__(config=config)
         self.num_local_experts = num_local_experts
         self.input_size = self.config.hidden_size
+        # --glu-stats-log-interval logs these experts under the layer set by TransformerLayer
+        self.glu_stats_site = "routed"
+        self.glu_stats_layer: Optional[int] = None
         assert not (
             self.config.add_bias_linear and config.bias_dropout_fusion
         ), "bias_dropout_fusion is not supported in TEGroupedMLP when add_bias_linear=True"
@@ -670,6 +674,9 @@ class TEGroupedMLP(MegatronModule):
                 name="expert_fc1",
                 forced_released_tensors=[permuted_local_hidden_states],
             )
+        if glu_stats_logging.is_active():
+            # no fc1 bias, as in the unfused GLU path of bias_act_func
+            glu_stats_logging.observe_fc1(self, fc1_output)
 
         if self.activation_recompute:
             self.activation_checkpoint = tensor_parallel.CheckpointWithoutOutput()
