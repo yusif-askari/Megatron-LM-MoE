@@ -189,6 +189,13 @@ class SharedExpertMLP(MLP):
                 if bias_parallel is not None:
                     intermediate_parallel = intermediate_parallel + bias_parallel
                 intermediate_parallel = self.activation_func(intermediate_parallel)
+            elif self.config.exp_learnable_gate is not None:
+                # --exp-gate learnable gate (megatron/core/exp_gates.py), as in MLP.forward
+                assert bias_parallel is None, "exp_learnable_gate: fc1 bias is not supported"
+                lead = intermediate_parallel.shape[:-1]
+                intermediate_parallel = self.exp_gate.weighted_glu(
+                    intermediate_parallel.reshape(-1, intermediate_parallel.shape[-1])
+                ).reshape(*lead, -1)
             elif self.config.bias_activation_fusion:
                 if self.activation_func == F.gelu:
                     if self.config.gated_linear_unit:

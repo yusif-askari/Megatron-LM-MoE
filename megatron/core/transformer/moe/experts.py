@@ -235,6 +235,7 @@ class TEGroupedMLP(MegatronModule):
 
         self.ep_group = pg_collection.ep
         self.tp_group = pg_collection.expt_tp
+        self.expt_dp_group = getattr(pg_collection, 'expt_dp', None)
 
         # Double the output width with gated linear unit, see https://arxiv.org/pdf/2002.05202.pdf
         ffn_hidden_size = not_none(self.config.moe_ffn_hidden_size)
@@ -297,6 +298,14 @@ class TEGroupedMLP(MegatronModule):
         if self.config.xssglu:
             self.xssglu_glu = XSSGLU(
                 num_local_experts=self.num_local_experts, config=self.config
+            )
+        # --exp-gate exp_pglu: one (p, b) per local expert, mapped onto the expert-sorted rows
+        # via tokens_per_expert (megatron/core/exp_gates.py).
+        if self.config.exp_learnable_gate is not None:
+            from megatron.core.exp_gates import LEARNABLE_GATES
+
+            self.exp_gate = LEARNABLE_GATES[self.config.exp_learnable_gate](
+                config=self.config, num_local_experts=self.num_local_experts
             )
         if self.config.polynorm:
             self.polynorm_act = PolyNormAct(
@@ -473,7 +482,14 @@ class TEGroupedMLP(MegatronModule):
             # When PolyNorm fuses the permuted_probs multiply into its kernel we skip the
             # eager post-multiply below.
             probs_fused = False
-            if self.config.gated_linear_unit and (self.config.pnglu or self.config.pn3glu):
+            if self.config.exp_learnable_gate is not None:
+                # --exp-gate exp_pglu: h = bf16(gate(y_gate) * y_value * prob), one rounding
+                assert bias_parallel is None, "exp_learnable_gate: fc1 bias is not supported"
+                intermediate_parallel = self.exp_gate.weighted_glu(
+                    intermediate_parallel, permuted_probs, tokens_per_expert
+                )
+                probs_fused = True
+            elif self.config.gated_linear_unit and (self.config.pnglu or self.config.pn3glu):
                 x_glu, x_linear = torch.chunk(intermediate_parallel, 2, dim=-1)
                 if (val := self.config.activation_func_clamp_value) is not None:
                     x_glu = x_glu.clamp(min=None, max=val)
@@ -619,6 +635,7 @@ class TEGroupedMLP(MegatronModule):
                 or self.config.xr2glu
                 or self.config.xssglu
                 or self.config.polynorm
+                or self.config.exp_learnable_gate is not None
             ):
                 # These all have the same per-expert-coefficient repeat_interleave gradient
                 # exposure as PolyNorm (see the docstring below) -- zero their padding rows too.
@@ -705,7 +722,7 @@ class TEGroupedMLP(MegatronModule):
             module_sharded_offsets = sharded_offsets
             if name in (
                 'polynorm_glu', 'xpr_act', 'gxpr_glu', 'gxpry_glu', 'gxprv2_glu', 'xr2_act',
-                'gxr2_glu', 'xr2glu', 'xssglu_glu', 'polynorm_act',
+                'gxr2_glu', 'xr2glu', 'xssglu_glu', 'polynorm_act', 'exp_gate',
             ) and not singleton_local_shards:
                 # The PolyNorm/XPR/GXPR/XR2/GXR2/XR2GLU/XSSGLU/PolyNormAct coefficients are stored as a single
                 # (num_local_experts,) tensor. Prepend an expert-parallel sharding axis so this rank's coefficients
@@ -722,6 +739,14 @@ class TEGroupedMLP(MegatronModule):
             sub_sd = sharded_state_dict_default(
                 module, f'{name}.', module_sharded_offsets, metadata, tp_group=self.tp_group
             )
+            if module_sharded_offsets is not sharded_offsets and self.expt_dp_group is not None:
+                # The default replica_id uses the full data-parallel rank, but EP is carved out
+                # of DP: EP ranks > 0 would count as replicas and their coefficient shard would
+                # never be written. Replicas of an expert differ only in the expert-DP rank
+                # (as in SequentialMLP.sharded_state_dict). Ported from Megatron-LM-MoE.
+                for sh_ten in sub_sd.values():
+                    if hasattr(sh_ten, 'replica_id') and len(sh_ten.replica_id) == 3:
+                        sh_ten.replica_id = (*sh_ten.replica_id[:2], self.expt_dp_group.rank())
             if name == 'linear_fc1' and self.config.gated_linear_unit:
                 num_global_experts = self.ep_group.size() * self.num_local_experts
                 local_expert_indices_offset = self.ep_group.rank() * self.num_local_experts
