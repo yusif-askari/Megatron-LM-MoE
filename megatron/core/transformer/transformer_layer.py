@@ -18,7 +18,7 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer import activation_norm_logging
+from megatron.core.transformer import activation_norm_logging, glu_stats_logging
 from megatron.core.transformer.cuda_graphs import is_graph_capturing
 from megatron.core.transformer.enums import CudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
@@ -411,6 +411,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         self.mlp = build_module(submodules.mlp, config=self.config, **additional_mlp_kwargs)
         if hasattr(self.mlp, 'set_layer_number'):
             self.mlp.set_layer_number(self.layer_number)
+        if not is_mtp_layer:  # zero-based decoder layer of the MLPs for --glu-stats-log-interval
+            glu_stats_logging.assign_layer(self.mlp, self.layer_number - 1)
 
         # [Module 9: BiasDropoutFusion]
         self.mlp_bda = build_module(submodules.mlp_bda)

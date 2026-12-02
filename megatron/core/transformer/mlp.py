@@ -52,6 +52,7 @@ from megatron.core.fusions.fused_bias_sssglu import (
     weighted_bias_sssglu_impl,
 )
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
+from megatron.core.transformer import glu_stats_logging
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
@@ -203,6 +204,10 @@ class MLP(MegatronModule):
         super().__init__(config=config)
 
         self.config: TransformerConfig = config
+        # --glu-stats-log-interval logs this MLP as glu_stats/<site>/..._layer_<glu_stats_layer>.
+        # TransformerLayer sets the layer (glu_stats_logging.assign_layer).
+        self.glu_stats_site = "routed" if is_expert else "dense"
+        self.glu_stats_layer: Optional[int] = None
 
         self.input_size = input_size if input_size != None else self.config.hidden_size
 
@@ -315,6 +320,8 @@ class MLP(MegatronModule):
         nvtx_range_push(suffix="linear_fc1")
         intermediate_parallel, bias_parallel = apply_module(self.linear_fc1)(hidden_states)
         nvtx_range_pop(suffix="linear_fc1")
+        if glu_stats_logging.is_active():
+            glu_stats_logging.observe_fc1(self, intermediate_parallel, bias_parallel)
 
         nvtx_range_push(suffix="activation")
         if self.config.use_te_activation_func:

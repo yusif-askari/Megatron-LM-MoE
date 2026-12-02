@@ -57,6 +57,7 @@ class SharedExpertMLP(MLP):
         config.ffn_hidden_size = config.moe_shared_expert_intermediate_size
         # TODO(Hepteract): pass pg_collection to MLP after refactoring MLP
         super().__init__(config=config, submodules=submodules, tp_group=pg_collection.tp)
+        self.glu_stats_site = "shared"  # --glu-stats-log-interval
 
         self.use_shared_expert_gate = gate
         if self.use_shared_expert_gate:
