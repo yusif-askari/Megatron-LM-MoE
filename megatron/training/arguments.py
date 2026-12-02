@@ -2558,8 +2558,9 @@ def _add_network_size_args(parser):
     group.add_argument('--exp-gate', type=str, default=None,
                        help='Activation-sweep gate by name from megatron/core/exp_gates.py, e.g. '
                        'exp_l0m1r0_p0.5_b1 (rsqrt bump), exp_arglu, or the learnable exp_pglu '
-                       '(per-expert p and b; fused kernels on the MXFP4 alto backend). Implies '
-                       'gated linear units.')
+                       '(per-expert p and b; fused kernels on the MXFP4 alto backend) and '
+                       'exp_pglu_split (per-expert p_L left of b, p_R right of b, and b; fused '
+                       'kernels on the MXFP4 alto backend). Implies gated linear units.')
     group.add_argument('--pnglu', action='store_true',
                        help='Replace the SiLU gate of SwiGLU with a learnable 2nd-order '
                        'PolyNorm: gate(x) = |a1|*RMSNorm(x) + |a2|*RMSNorm(x**2). '

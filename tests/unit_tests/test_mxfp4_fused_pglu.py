@@ -146,6 +146,10 @@ def part_b_and_c():
     dev = torch.device("cuda", 0)
     gen = torch.Generator(device=dev).manual_seed(0)
     keep = []
+    # The comparisons below take the bf16-rounded fc1 result as the common input of the fused kernels and of the
+    # reference paths, so the forward kernel runs with ALTO_FWD_FC1_FP32=0 here (the default 1 computes h from the
+    # fp32 fc1 result, which the reference paths do not have). The times are those of ALTO_FWD_FC1_FP32=0 too.
+    mxfp4_alto.fused_gate_settings(fwd_fc1_fp32=0)
 
     def gate_module(E):
         m = exp_gates.ExpPGLU(num_local_experts=E).to(dev)

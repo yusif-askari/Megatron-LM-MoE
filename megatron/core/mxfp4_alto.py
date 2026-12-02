@@ -439,14 +439,24 @@ class _AltoFusedSwiGLUMLP(torch.autograd.Function):
     """out = fc2(SwiGLU(fc1(x)) * p) over the local experts' token segments (no bias), as
     TEGroupedMLP computes it with weighted SwiGLU, on ALTO's kernels with the forward fused:
     fc1 GEMM -> bf16 y -> h = bf16(silu(g) v p) -> Q(h), Q(H h) in one kernel (fused_swiglu.py).
+    The gate arithmetic is set by ALTO_SWIGLU_FAST (default 3) and ALTO_FWD_FC1_FP32 (default 1: h is computed from
+    the fp32 fc1 result, y is stored in bf16), documented in fused_swiglu.py; with both at 0 this function equals the
+    unfused path (ALTO GEMM, Megatron's weighted SwiGLU, ALTO quantizer) bit for bit (fused_gate_settings).
     Backward: fc2 wgrad; fc2 dgrad + SwiGLU backward + Q(dy1) in one kernel (FUSED_SWIGLU_BWD); fc1 dgrad/wgrad.
     With raw_p, gb (exp_gates.ExpPGLU parameters, one per local expert) the gate is pglu instead of silu
-    (kernels with GATE=1; megatron/core/exp_gates.py is the reference) and their gradients are returned."""
+    (kernels with GATE=1; megatron/core/exp_gates.py is the reference) and their gradients are returned.
+    With gb, gc and no raw_p the gate is bglu with p = 2 and the slope shift c (exp_bglu_p2, exp_bglu_p2_c,
+    exp_bglu_p2_cs; kernels with GATE=2): gate(g) = F_2(g - b) - F_2(-b) + c g; dL/db, dL/dc are returned.
+    With raw_p, raw_pr, gb (exp_gates.ExpPGLUSplit parameters rho_L, rho_R, b) the gate is the split pglu (one
+    exponent on each side of b; ALTO's fused_spglu.py) and dL/drho_L, dL/drho_R, dL/db are returned."""
 
     @staticmethod
-    def forward(ctx, x, probs, raw_p, gb, perm, m_splits, n_fc1, *weights):
+    def forward(ctx, x, probs, raw_p, gb, gc, raw_pr, perm, m_splits, n_fc1, *weights):
         A = _alto()
-        from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_swiglu import fc1_swiglu_quant
+        if raw_pr is not None:     # split pglu: its own kernels (fused_spglu.py)
+            from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_spglu import fc1_spglu_quant as fc1_swiglu_quant
+        else:
+            from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_swiglu import fc1_swiglu_quant
 
         m_splits = list(m_splits)
         w1, w2 = weights[:n_fc1], weights[n_fc1:]
@@ -488,15 +498,16 @@ class _AltoFusedSwiGLUMLP(torch.autograd.Function):
             pp = torch.zeros(tp, dtype=probs.dtype, device=x.device).index_copy_(0, rows, probs.reshape(-1))
             xq, xs, xq_t, xs_t = A.dual_quantize(xp, h, use_sr=False, blockscale_selection="default")
         w1q, w1s = _stack_tile(w1, "fc1")
-        pglu = (raw_p, gb) if raw_p is not None else None      # read by the kernel only (no autograd in here)
-        y1, hq, hs, hq_t, hs_t = fc1_swiglu_quant(xq, xs, w1q, w1s, idx, pp, h, src_rows=src, pglu=pglu)
+        # gate parameters: read by the kernel only (no autograd in here)
+        y1, hq, hs, hq_t, hs_t = fc1_swiglu_quant(xq, xs, w1q, w1s, idx, pp, h, src_rows=src,
+                                                  **_gate_kwargs(raw_p, gb, gc, raw_pr))
         w2q, w2s = _stack_tile(w2, "fc2")
         outp = A.ops.mxfp4_grouped_gemm_forward(
             inputs=hq, expert_weights=w2q, expert_indices=idx, input_scales=hs, weight_scales=w2s,
             trans_weights=True, use_2dblock_x=False, use_2dblock_w=True, output_dtype=x.dtype,
             **(dict(out_rows=src, out_len=x.shape[0]) if use_map else {}))
         ctx.save_for_backward(xq_t, xs_t, w1q, w1s, y1, pp, hq_t, hs_t, w2q, w2s, idx,
-                              src if use_map else rows, raw_p, gb, *weights)
+                              src if use_map else rows, raw_p, gb, gc, raw_pr, *weights)
         # row counts of the experts' segments in the grouped layout (for the pglu coefficient gradients)
         ctx.seg = m_splits if nopad else [int(math.ceil(m / ALIGN) * ALIGN) for m in m_splits]
         # (the fused backward kernel finds the segments from idx; only the unfused backward uses ctx.seg)
@@ -509,9 +520,13 @@ class _AltoFusedSwiGLUMLP(torch.autograd.Function):
         A = _alto()
         from megatron.core.fusions.fused_bias_swiglu import weighted_swiglu_back
 
-        xq_t, xs_t, w1q, w1s, y1, pp, hq_t, hs_t, w2q, w2s, idx, rows, raw_p, gb, *weights = ctx.saved_tensors
+        (xq_t, xs_t, w1q, w1s, y1, pp, hq_t, hs_t, w2q, w2s, idx, rows, raw_p, gb, gc, raw_pr,
+         *weights) = ctx.saved_tensors
         w1, w2 = weights[:ctx.n_fc1], weights[ctx.n_fc1:]
-        pglu = raw_p is not None
+        spglu = raw_pr is not None
+        pglu = raw_p is not None and not spglu
+        bglu2 = raw_p is None and gb is not None
+        gated = pglu or bglu2 or spglu     # fp32 dh, parameter gradients
         h = _h_bf16(dout.device)
         gemm = dict(trans_weights=True, use_2dblock_x=False, use_2dblock_w=True, k_pack_w=False,
                     output_dtype=ctx.dtype)
@@ -531,19 +546,40 @@ class _AltoFusedSwiGLUMLP(torch.autograd.Function):
         grads2 = _grouped_wgrad(dq_t, ds_t, hq_t, hs_t, idx, w2, ctx.dtype)
         if FUSED_SWIGLU_BWD:
             # fc2 dgrad -> weighted SwiGLU backward -> Q_sr(dy1), Q_sr(H dy1) in one kernel
-            from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_swiglu import fc2_dgrad_swiglu_bwd
+            if spglu:
+                from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_spglu import (
+                    fc2_dgrad_spglu_bwd as fc2_dgrad_swiglu_bwd)
+            else:
+                from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_swiglu import fc2_dgrad_swiglu_bwd
 
             gq, gs, gq_t, gs_t, dpp, *dpg = fc2_dgrad_swiglu_bwd(
                 dq, ds, w2q, w2s, idx, y1, pp, h, use_sr=_sr(), src_rows=src,
-                pglu=(raw_p, gb) if pglu else None)
+                **_gate_kwargs(raw_p, gb, gc, raw_pr))
         else:
             if rm:                         # Megatron's backward works on the padded rows: padded probs
                 pp = torch.zeros(ctx.tp, dtype=pp.dtype, device=pp.device).index_copy_(
                     0, (src >= 0).nonzero().squeeze(1), pp.index_select(0, src[src >= 0].long()))
             dh = A.ops.mxfp4_grouped_gemm_backward_inputs(
                 grad_output=dq, expert_weights=w2q, expert_indices=idx, go_scales=ds,
-                expert_weight_scales=w2s, **{**gemm, **(dict(output_dtype=torch.float32) if pglu else {})})
-            if pglu:
+                expert_weight_scales=w2s, **{**gemm, **(dict(output_dtype=torch.float32) if gated else {})})
+            if bglu2:
+                # bglu (p = 2) + c backward (Megatron's reference, exp_gates) on fp32 dh, per grouped row
+                from megatron.core import exp_gates
+
+                er = idx.long()
+                dy1, dpp, s = exp_gates.pglu_bwd_rows(
+                    dh, y1, pp.unsqueeze(-1), exp_gates.bglu_coefficients(gb, 2.0).index_select(0, er),
+                    gc.float().index_select(0, er).unsqueeze(-1))
+                tot = exp_gates.segment_sum(s, ctx.seg)
+                dpg = (tot[:, 1].float(), tot[:, 2].float())
+            elif spglu:
+                # split pglu backward (Megatron's reference, exp_gates) on fp32 dh, per grouped row
+                from megatron.core import exp_gates
+
+                coef = exp_gates.spglu_coefficients(raw_p, raw_pr, gb)
+                dy1, dpp, s = exp_gates.spglu_bwd_rows(dh, y1, pp.unsqueeze(-1), coef.index_select(0, idx.long()))
+                dpg = exp_gates.spglu_param_grads(raw_p, raw_pr, gb, exp_gates.segment_sum(s, ctx.seg))
+            elif pglu:
                 # pglu backward (Megatron's reference, exp_gates) on fp32 dh, per grouped row
                 from megatron.core import exp_gates
 
@@ -572,12 +608,16 @@ class _AltoFusedSwiGLUMLP(torch.autograd.Function):
             dpp = dpp.reshape(-1)
             dprobs = (dpp if direct else dpp.index_select(0, rows)).reshape(ctx.p_shape).to(ctx.p_dtype)
         grads = grads1 + grads2
-        d_raw = d_b = None
-        if pglu:
+        d_raw = d_b = d_c = d_raw_r = None
+        if spglu:
+            d_raw, d_raw_r, d_b = dpg[0].to(raw_p.dtype), dpg[1].to(raw_pr.dtype), dpg[2].to(gb.dtype)
+        elif pglu:
             d_raw, d_b = dpg[0], dpg[1]
             if d_raw.dtype != raw_p.dtype or d_b.dtype != gb.dtype:
                 d_raw, d_b = d_raw.to(raw_p.dtype), d_b.to(gb.dtype)
-        return (dx, dprobs, d_raw, d_b, None, None, None, *grads)
+        elif bglu2:
+            d_b, d_c = dpg[0].to(gb.dtype), dpg[1].to(gc.dtype)
+        return (dx, dprobs, d_raw, d_b, d_c, d_raw_r, None, None, None, *grads)
 
 
 _ONES = {}
@@ -590,21 +630,51 @@ def _ones(n, device):
     return _ONES[key]
 
 
+# --exp-gate names whose MLP runs on the fused kernels: pglu (GATE=1), bglu with p = 2 without / with the
+# slope shift c (GATE=2) and the split pglu (GATE=3)
+FUSED_GATES = ("exp_pglu", "exp_bglu_p2", "exp_bglu_p2_c", "exp_bglu_p2_cs", "exp_pglu_split")
+_ZEROS = {}
+
+
 def _gate_params(gate):
-    """(raw_p, b) of an exp_gates.ExpPGLU module, (None, None) for SwiGLU."""
+    """(raw_p, b, c, raw_pr) for the fused MLP: exp_gates.ExpPGLU -> (raw_p, b, None, None); ExpBGLU / ExpBGLUC /
+    ExpBGLUCS with p = 2 -> (None, b, c, None), c = 0 without a slope shift; ExpPGLUSplit -> (rho_L, b, None,
+    rho_R); four None for SwiGLU."""
     if gate is None:
-        return None, None
+        return None, None, None, None
     from megatron.core import exp_gates
 
-    assert isinstance(gate, exp_gates.ExpPGLU), f"fused MXFP4 MLP: unsupported gate {type(gate).__name__}"
-    return gate.raw_p, gate.b
+    if type(gate) is exp_gates.ExpPGLUSplit:
+        return gate.raw_p_l, gate.b, None, gate.raw_p_r
+    if type(gate) is exp_gates.ExpPGLU:
+        return gate.raw_p, gate.b, None, None
+    assert isinstance(gate, exp_gates.ExpBGLU) and float(gate.p) == 2.0, (
+        f"fused MXFP4 MLP: unsupported gate {type(gate).__name__}")
+    c = gate._gate_args()[2]
+    if c is None:
+        key = (gate.b.shape[0], gate.b.device)
+        if key not in _ZEROS:
+            _ZEROS[key] = torch.zeros(key[0], dtype=torch.float32, device=key[1])
+        c = _ZEROS[key]
+    return None, gate.b, c, None
+
+
+def _gate_kwargs(raw_p, gb, gc, raw_pr=None):
+    """The gate argument of ALTO's fused kernels from the autograd function's (raw_p, gb, gc, raw_pr)."""
+    if raw_pr is not None:
+        return dict(spglu=(raw_p, raw_pr, gb))
+    if raw_p is not None:
+        return dict(pglu=(raw_p, gb))
+    if gb is not None:
+        return dict(bglu2=(gb, gc.contiguous()))
+    return {}
 
 
 def fused_swiglu_dense(x, w1, w2, gate=None):
     """Dense MLP fc2(SwiGLU(fc1(x))) (shared expert, dense MLP layer) on the fused kernels of the routed
     MLP, as one expert holding all tokens: x [T, K], w1 [2F, K], w2 [K, F]. Same numerics as the unfused
-    MXFP4 path (MXFP4 linear, Megatron's bias_swiglu_impl, MXFP4 linear). gate: an exp_gates.ExpPGLU
-    (pglu instead of SwiGLU) or None."""
+    MXFP4 path (MXFP4 linear, Megatron's bias_swiglu_impl, MXFP4 linear). gate: an exp_gates module of
+    FUSED_GATES (instead of SwiGLU) or None."""
     return _AltoFusedSwiGLUMLP.apply(x, None, *_gate_params(gate), None, [x.shape[0]], 1, w1, w2)
 
 
@@ -629,7 +699,7 @@ def fuse_dense_mlps(decoder, patched):
         if not isinstance(mod, MLP) or f"{name}.linear_fc1" not in names or f"{name}.linear_fc2" not in names:
             continue
         c = mod.config
-        pglu = c.exp_learnable_gate == 'exp_pglu'      # pglu (one p, b per MLP) instead of SwiGLU
+        pglu = c.exp_learnable_gate in FUSED_GATES     # learnable gate (one set per MLP) instead of SwiGLU
         if not (c.gated_linear_unit and mod.activation_func == F.silu and (c.bias_activation_fusion or pglu)
                 and not c.use_te_activation_func and c.activation_func_clamp_value is None
                 and c.glu_linear_offset == 0.0 and not c.activation_func_fp8_input_store
@@ -662,8 +732,24 @@ def fuse_dense_mlps(decoder, patched):
     return fused
 
 
+def fused_gate_settings(swiglu_fast=None, fwd_fc1_fp32=None):
+    """ALTO_SWIGLU_FAST and ALTO_FWD_FC1_FP32 of the ALTO fused kernels (fused_swiglu.py) for this process: returns
+    the pair that was in effect, then sets the values that are not None. (0, 0) is the arithmetic that equals the
+    unfused path bit for bit; the tests use it for their bitwise comparisons."""
+    _alto()
+    from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm import fused_spglu as SP
+    from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm import fused_swiglu as FS
+    prev = (FS.SWIGLU_FAST, FS.FWD_FC1_FP32)
+    if swiglu_fast is not None:
+        FS.SWIGLU_FAST = int(swiglu_fast)
+    if fwd_fc1_fp32 is not None:
+        FS.FWD_FC1_FP32 = int(fwd_fc1_fp32)
+        SP.FC1_FP32 = bool(fwd_fc1_fp32)       # split pglu kernels: fp32 (training) or the stored bf16 values
+    return prev
+
+
 def fused_swiglu_mlp(x, m_splits, probs, w1, w2, gate=None, perm=None):
-    """Routed-expert MLP fc2(weighted SwiGLU(fc1(x), probs)) on the fused kernels; gate: an exp_gates.ExpPGLU
-    with one (p, b) per local expert (weighted pglu instead of SwiGLU) or None. perm (chunk_perm, optional): x
+    """Routed-expert MLP fc2(weighted SwiGLU(fc1(x), probs)) on the fused kernels; gate: an exp_gates module of
+    FUSED_GATES with one parameter set per local expert (instead of SwiGLU) or None. perm (chunk_perm, optional): x
     and probs are not sorted by expert; expert-sorted token t is row perm[t]. The output has x's row order."""
     return _AltoFusedSwiGLUMLP.apply(x, probs, *_gate_params(gate), perm, list(m_splits), len(w1), *w1, *w2)

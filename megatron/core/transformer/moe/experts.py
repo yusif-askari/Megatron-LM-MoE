@@ -605,7 +605,7 @@ class TEGroupedMLP(MegatronModule):
             return False
         from megatron.core import mxfp4_alto
 
-        pglu = c.exp_learnable_gate == 'exp_pglu'
+        pglu = c.exp_learnable_gate in mxfp4_alto.FUSED_GATES
         return (
             mxfp4_alto.FUSED_SWIGLU
             and c.gated_linear_unit

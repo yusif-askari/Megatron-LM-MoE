@@ -3,7 +3,12 @@ against the unfused path (fc1, Megatron's weighted_bias_swiglu_impl, fc2), on th
 emulation, at the 1.5B and 5B latent-MoE shapes; then the time of both hardware paths.
 
 1. Stochastic rounding off (mxfp4_emulation._FORCE_RNE): out, dx, dprobs, dW1, dW2 compared bitwise:
-   fused vs unfused (hardware), unfused hardware vs emulation.
+   fused vs unfused (hardware), unfused hardware vs emulation. The fused kernels run with ALTO_SWIGLU_FAST=0 and
+   ALTO_FWD_FC1_FP32=0 here, the arithmetic that equals the unfused path (mxfp4_alto.fused_gate_settings(0, 0)).
+   Then the fused kernels with the settings of the environment (default 3 and 1): row maps against padded copies
+   bitwise, and the relative L2 difference to the unfused path, which must be below 0.1 (d(probs): 0.02). That
+   difference is not an error of the fused kernels (they are the more accurate side against an fp64 reference,
+   train/bench/bench_swiglu_vs_fp64.py in the optional-project repository); the bound catches a wrong formula.
 2. Time (CUDA events, median): forward only and forward + backward, 64 local experts, realistic token
    counts, weight cache on (as in training, one step = many micro-batches).
 
@@ -148,6 +153,10 @@ def main():
         x, p, w1, w2, dout = operands(m, d, f, len(m))
         emu._FORCE_RNE = True
         emu.new_step()
+        settings = mxfp4_alto.fused_gate_settings()          # from the environment (default 3, 1)
+        ad = run(fused, "alto", x, m, p, w1, w2, dout)
+        adp = run(fused_padded, "alto", x, m, p, w1, w2, dout)
+        mxfp4_alto.fused_gate_settings(0, 0)                 # the arithmetic of the unfused path, for the bitwise part
         a = run(fused, "alto", x, m, p, w1, w2, dout)
         a1 = run(fused_fwd_only, "alto", x, m, p, w1, w2, dout)
         ap = run(fused_padded, "alto", x, m, p, w1, w2, dout)
@@ -165,7 +174,11 @@ def main():
                 sr[label].append([rel(s[k], b[k]) for k in ("dx", "dprobs", "dw1", "dw2")])
             emu.end_step()
         sr_mean = {k: torch.tensor(v).mean(0).tolist() for k, v in sr.items()}
-        r = {"fused_vs_unfused_alto": mism(a, b), "fused_fwd_only_vs_unfused_alto": mism(a1, b),
+        mxfp4_alto.fused_gate_settings(*settings)            # the times below are those of the environment's settings
+        r = {"fused_settings (ALTO_SWIGLU_FAST, ALTO_FWD_FC1_FP32)": list(settings),
+             "fused_at_settings_vs_unfused_rel": {k: rel(ad[k], b[k]) for k in ad},
+             "fused_at_settings_row_map_vs_padded": mism(ad, adp),
+             "fused_vs_unfused_alto": mism(a, b), "fused_fwd_only_vs_unfused_alto": mism(a1, b),
              "row_map_vs_padded_fused": mism(a, ap), "row_map_vs_padded_unfused": mism(b, bp),
              "fused_vs_unfused_dprobs_rel": rel(a["dprobs"], b["dprobs"]),
              "sr_rel_err_vs_rne (dx, dprobs, dw1, dw2)": sr_mean,
@@ -243,8 +256,13 @@ def main():
     ok = ok and all(v == 0 for r in res.values() for k, v in r["row_map_vs_padded_fused"].items() if k != "dprobs")
     ok = ok and all(r["fused_vs_unfused_dprobs_rel"] < 1e-5 for r in res.values())
     ok = ok and all(0.9 < q < 1.1 for r in res.values() for q in r["sr_err_ratio_fused_over_unfused"])
-    print("PASS (fused = unfused bitwise except d(probs) at fp32 rounding; row maps = padded copies; SR statistics "
-          "equal)" if ok else "FAIL")
+    ok = ok and all(v == 0 for r in res.values() for k, v in r["fused_at_settings_row_map_vs_padded"].items()
+                    if k != "dprobs")
+    ok = ok and all(v < (0.02 if k == "dprobs" else 0.1) for r in res.values()
+                    for k, v in r["fused_at_settings_vs_unfused_rel"].items())
+    print("PASS (fused with ALTO_SWIGLU_FAST=0, ALTO_FWD_FC1_FP32=0 = unfused bitwise except d(probs) at fp32 "
+          "rounding; row maps = padded copies; SR statistics equal; fused at the environment's settings within the "
+          "bound of the unfused path)" if ok else "FAIL")
     json.dump(res, open(sys.argv[1] if len(sys.argv) > 1 else "test_mxfp4_fused_swiglu.json", "w"), indent=1)
     sys.exit(0 if ok else 1)
 

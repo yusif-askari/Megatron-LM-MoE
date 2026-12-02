@@ -77,11 +77,20 @@ def main():
         dout = (torch.randn(T, d, device=dev, generator=g) * 1e-3).bfloat16()
         emu._FORCE_RNE = True
         emu.new_step()
+        settings = mxfp4_alto.fused_gate_settings()          # from the environment (default 3, 1)
+        ad = run(fused, x, w1, w2, dout)
+        # bitwise part: ALTO_SWIGLU_FAST=0, ALTO_FWD_FC1_FP32=0, the arithmetic that equals the unfused path
+        mxfp4_alto.fused_gate_settings(0, 0)
         a, b = run(fused, x, w1, w2, dout), run(unfused, x, w1, w2, dout)
         am, bm = run(fused, x, w1, w2, dout, True), run(unfused, x, w1, w2, dout, True)
         emu.end_step()
         r = {"fused_vs_unfused": {k: int((a[k] != b[k]).sum()) for k in a},
              "fused_vs_unfused_main_grad": {k: int((am[k] != bm[k]).sum()) for k in am}}
+        # fused at the environment's settings: relative L2 difference to the unfused path (not an error of the fused
+        # kernels, see test_mxfp4_fused_swiglu.py; the bound catches a wrong formula)
+        r["fused_settings (ALTO_SWIGLU_FAST, ALTO_FWD_FC1_FP32)"] = list(settings)
+        r["fused_at_settings_vs_unfused_rel"] = {k: rel(ad[k], b[k]) for k in ad}
+        ok = ok and all(v < 0.1 for v in r["fused_at_settings_vs_unfused_rel"].values())
         ok = ok and all(v == 0 for v in r["fused_vs_unfused"].values())
         ok = ok and all(v == 0 for v in r["fused_vs_unfused_main_grad"].values())
         emu._FORCE_RNE = False
@@ -96,6 +105,7 @@ def main():
         r["sr_err_ratio_fused_over_unfused (dx, dw1, dw2)"] = [round(p / q, 4) for p, q in
                                                               zip(mean["fused"], mean["unfused"])]
         ok = ok and all(0.9 < q < 1.1 for q in r["sr_err_ratio_fused_over_unfused (dx, dw1, dw2)"])
+        mxfp4_alto.fused_gate_settings(*settings)            # the times below are those of the environment's settings
 
         # time, with main_grad (gradient-accumulation fusion on both), weight cache on
         emu.new_step()
@@ -130,7 +140,8 @@ def main():
         r["per_round_speedup"] = [round(u / q, 3) for u, q in zip(rounds["unfused"], rounds["fused"])]
         res[name] = r
         print(name, json.dumps(r), flush=True)
-    print("PASS (fused = unfused bitwise; SR statistics equal)" if ok else "FAIL")
+    print("PASS (fused with ALTO_SWIGLU_FAST=0, ALTO_FWD_FC1_FP32=0 = unfused bitwise; SR statistics equal; fused at "
+          "the environment's settings within the bound of the unfused path)" if ok else "FAIL")
     json.dump(res, open(sys.argv[1] if len(sys.argv) > 1 else "test_mxfp4_fused_dense.json", "w"), indent=1)
     sys.exit(0 if ok else 1)
 
