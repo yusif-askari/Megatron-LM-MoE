@@ -455,6 +455,8 @@ class _AltoFusedSwiGLUMLP(torch.autograd.Function):
         A = _alto()
         if raw_pr is not None:     # split pglu: its own kernels (fused_spglu.py)
             from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_spglu import fc1_spglu_quant as fc1_swiglu_quant
+        elif gb is None and _swiglu_min():
+            from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_swiglu_min import fc1_swiglu_quant
         else:
             from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_swiglu import fc1_swiglu_quant
 
@@ -549,6 +551,8 @@ class _AltoFusedSwiGLUMLP(torch.autograd.Function):
             if spglu:
                 from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_spglu import (
                     fc2_dgrad_spglu_bwd as fc2_dgrad_swiglu_bwd)
+            elif not gated and _swiglu_min():
+                from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_swiglu_min import fc2_dgrad_swiglu_bwd
             else:
                 from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.fused_swiglu import fc2_dgrad_swiglu_bwd
 
@@ -730,6 +734,14 @@ def fuse_dense_mlps(decoder, patched):
         mod.forward = types.MethodType(forward, mod)
         fused.append(name)
     return fused
+
+
+def _swiglu_min():
+    """True if SwiGLU runs on ALTO's fused_swiglu_min.py: the kernels of fused_swiglu.py at its default settings
+    (ALTO_SWIGLU_FAST=3, ALTO_FWD_FC1_FP32=1) in a file of their own, with the same outputs bit for bit. Any other
+    setting (fused_gate_settings, the environment) runs on fused_swiglu.py."""
+    from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm import fused_swiglu as FS
+    return (FS.SWIGLU_FAST, FS.FWD_FC1_FP32) == (3, 1)
 
 
 def fused_gate_settings(swiglu_fast=None, fwd_fc1_fp32=None):
