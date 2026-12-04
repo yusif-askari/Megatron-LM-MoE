@@ -8,7 +8,8 @@ decoder indices, as in `activation_norm/*`. Implementation in
 
 For a gated MLP the fc1 output splits into the gate input `z2` and the value `z1`, and
 
-- `h = f(z2) * z1` is the input of fc2 (`f = config.activation_func`),
+- `h = f(z2) * z1` is the input of fc2 (`f = config.activation_func`, or the learnable
+  `--exp-gate` gate with the coefficients of the token's expert),
 - `dz2 = dL/dz2` is the gate half of the fc1 output gradient.
 
 MXFP4 stores each run of 32 consecutive hidden units of a row (a block) as FP4 (E2M1) values
@@ -62,7 +63,12 @@ disjoint elements; pipeline stages contribute only the layers they own.
   before the router-probability multiply. That multiply scales a whole token row by one
   number, so it leaves `blk32_kurtosis` unchanged and changes the MXFP4 metrics only through
   the power-of-two rounding of the block scale.
-- Gates with learnable coefficients (`--pnglu`, `--gxpr`, ...), non-gated MLPs and
+- The learnable `--exp-gate` gates (PGLU, BGLU, split PGLU and their slope-shift variants in
+  `megatron/core/exp_gates.py`) are covered. For them `h` and the slope are computed in fp32
+  from the coefficients of each row's expert, and `h` is rounded once to the training dtype, as
+  in their training path. The slope is the analytic one of the gate's backward, which is 1 at
+  `z2 = b`.
+- The other gates with learnable coefficients (`--pnglu`, `--gxpr`, ...), non-gated MLPs and
   `use_te_activation_func` are not covered. MTP layers are skipped.
 - With `--fp8` / `--fp4` the zero padding rows of the grouped experts count in the dead-zone
   fractions (they add no `h` or `dz2` elements).

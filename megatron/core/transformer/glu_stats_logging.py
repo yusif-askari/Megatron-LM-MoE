@@ -4,7 +4,8 @@
 
 For a gated MLP the fc1 output is split into the gate input z2 and the value z1, and
 
-    h = f(z2) * z1        (the input of fc2, f = config.activation_func)
+    h = f(z2) * z1        (the input of fc2, f = config.activation_func, or the learnable
+                          --exp-gate gate with the coefficients of the token's expert)
     dz2 = dL/dz2          (the gate half of the fc1 output gradient)
 
 Both are what an MXFP4 recipe quantizes. h is the fc2 forward operand, dz2 the gate half of
@@ -57,10 +58,12 @@ f(z2) * (z1 + glu_linear_offset) after the optional activation_func_clamp_value 
 the training dtype, before the routed experts' router-probability multiply. That multiply
 scales a whole token row by one number, which leaves blk32_kurtosis unchanged and changes the
 MXFP4 statistics only through the power-of-two rounding of the scale. dz2 comes from a
-gradient hook on the fc1 output. Gates with learnable coefficients (pnglu, gxpr, ...) and
-use_te_activation_func are not covered. With --fp8 / --fp4 the zero padding rows of the
-grouped experts are included; they add no h or dz2 elements but count in the dead-zone
-fractions.
+gradient hook on the fc1 output. For the learnable --exp-gate gates (pglu family,
+megatron/core/exp_gates.py) h and the slope are computed in fp32 from the coefficients of each
+row's expert and h is rounded once to the training dtype, as in their training path. The other
+learnable gates (pnglu, gxpr, ...) and use_te_activation_func are not covered. With --fp8 /
+--fp4 the zero padding rows of the grouped experts are included; they add no h or dz2 elements
+but count in the dead-zone fractions.
 
 Recording only happens inside the scheduled forward step (wrap_forward_step), so activation
 recomputation is not counted twice. A checkpointed MLP records h and the slope in its first
@@ -179,27 +182,29 @@ def assign_layer(module: torch.nn.Module, layer: int) -> None:
 
 # ---- recording ------------------------------------------------------------------------------
 def observe_fc1(module: torch.nn.Module, fc1_output: torch.Tensor,
-                bias: Optional[torch.Tensor] = None) -> None:
+                bias: Optional[torch.Tensor] = None, tokens_per_expert=None) -> None:
     """Called by MLP / TEGroupedMLP right after fc1 on sampled steps. ``fc1_output`` is
     [..., 2F] = [z2 | z1] (gate half first, as in the GLU paths); ``bias`` is the separate fc1
-    bias, if any. Records h and the slope f'(z2) now and dz2 when the gradient arrives."""
+    bias, if any; ``tokens_per_expert`` gives the expert of each row for a learnable gate with
+    several local experts. Records h and the slope f'(z2) now and dz2 when the gradient
+    arrives."""
     layer = getattr(module, "glu_stats_layer", None)
-    config = module.config
-    if not _active or layer is None or not _is_plain_glu(config):
+    if not _active or layer is None or not _is_supported(module):
         return
     key = (module.glu_stats_site, layer)
     if _in_forward:
-        _record_forward(key, config, fc1_output, bias)
+        _record_forward(key, module, fc1_output, bias, tokens_per_expert)
     if fc1_output.requires_grad:
         fc1_output.register_hook(partial(_record_dz2, key))
 
 
-def _is_plain_glu(config) -> bool:
-    return (
-        config.gated_linear_unit
-        and not config.use_te_activation_func
-        and not any(getattr(config, flag, False) for flag in _LEARNABLE_GLU_FLAGS)
-    )
+def _is_supported(module) -> bool:
+    config = module.config
+    if not config.gated_linear_unit or config.use_te_activation_func:
+        return False
+    if getattr(config, "exp_learnable_gate", None) is not None:
+        return getattr(module, "exp_gate", None) is not None
+    return not any(getattr(config, flag, False) for flag in _LEARNABLE_GLU_FLAGS)
 
 
 def _rows_per_chunk(width: int) -> int:
@@ -207,15 +212,31 @@ def _rows_per_chunk(width: int) -> int:
 
 
 @torch.no_grad()
-def _record_forward(key: tuple, config, fc1_output: torch.Tensor,
-                    bias: Optional[torch.Tensor]) -> None:
+def _record_forward(key: tuple, module, fc1_output: torch.Tensor,
+                    bias: Optional[torch.Tensor], tokens_per_expert) -> None:
+    config = module.config
     y = fc1_output.detach()
     if bias is not None:
         y = y + bias.detach()
     y = y.reshape(-1, y.shape[-1])
     half = y.shape[-1] // 2
+    rows = _rows_per_chunk(y.shape[-1])
+    gate = getattr(module, "exp_gate", None) if getattr(config, "exp_learnable_gate", None) else None
+    if gate is not None:
+        expert_ids = None
+        if gate.num_local_experts > 1:
+            counts = torch.as_tensor(gate._counts(y.shape[0], tokens_per_expert), device=y.device)
+            experts = torch.arange(len(counts), device=y.device)
+            expert_ids = torch.repeat_interleave(experts, counts, output_size=y.shape[0])
+        for start in range(0, y.shape[0], rows):
+            z2, z1 = y[start:start + rows, :half], y[start:start + rows, half:]
+            ids = None if expert_ids is None else expert_ids[start:start + rows]
+            g, slope = learnable_gate_and_slope(gate, z2.float(), ids)
+            _add(key, "h", tensor_sums((g * z1.float()).to(y.dtype)))
+            _add(key, "slope", slope_block_sums(slope))
+        return
     clamp = config.activation_func_clamp_value
-    for chunk in y.split(_rows_per_chunk(y.shape[-1])):
+    for chunk in y.split(rows):
         z2, z1 = chunk[:, :half], chunk[:, half:]
         if clamp is not None:
             z2 = z2.clamp(min=None, max=clamp)
@@ -223,6 +244,34 @@ def _record_forward(key: tuple, config, fc1_output: torch.Tensor,
         h = config.activation_func(z2) * (z1 + config.glu_linear_offset)
         _add(key, "h", tensor_sums(h))
         _add(key, "slope", slope_sums(z2, config.activation_func))
+
+
+def learnable_gate_and_slope(gate, x: torch.Tensor, expert_ids: Optional[torch.Tensor] = None):
+    """g(x) and g'(x), both fp32, of a learnable --exp-gate gate (pglu family of
+    megatron/core/exp_gates.py) for fp32 gate inputs x [N, F]. Row i uses the coefficients of
+    expert ``expert_ids[i]`` (None for a gate with one coefficient set). The slope is the analytic
+    one of the gate's backward, g'(x) = K (1 + w)^-p on the side of b where 0 lies and
+    (1 + w)^-p on the other, plus the slope shift c if the gate has one; it is 1 at x = b."""
+    from megatron.core import exp_gates
+
+    def per_row(table):
+        return table if expert_ids is None else table[expert_ids]
+
+    if isinstance(gate, exp_gates.ExpPGLUSplit):
+        cr = per_row(exp_gates.spglu_coefficients(gate.raw_p_l, gate.raw_p_r, gate.b))
+        g, same, w, _, _, em1, _ = exp_gates._spglu_eval(x, cr)
+        k, c = cr[..., 7:8], None
+    else:
+        raw_p, p_fixed, c = gate._gate_args()
+        cr = per_row(exp_gates._coefficient_table(raw_p, gate.b, p_fixed))
+        g, same, _, w, _, _, em1, _ = exp_gates._pglu_eval(x, cr)
+        k = cr[..., 6:7]
+    tail = (em1 + 1.0) / (1.0 + w)  # (1 + w)^-p = exp((1 - p) ln(1 + w)) / (1 + w)
+    slope = torch.where(same, k * tail, tail)
+    if c is not None:
+        cc = per_row(c.float().unsqueeze(-1))
+        g, slope = g + cc * x, slope + cc
+    return g, slope
 
 
 @torch.no_grad()
@@ -335,6 +384,11 @@ def slope_sums(z2: torch.Tensor, activation_func: Callable) -> torch.Tensor:
     with torch.enable_grad():
         z = z2.detach().float().requires_grad_(True)
         (slope,) = torch.autograd.grad(activation_func(z).sum(), z)
+    return slope_block_sums(slope)
+
+
+def slope_block_sums(slope: torch.Tensor) -> torch.Tensor:
+    """The _SLOPE_SUMS of fp32 slopes [..., F], as float64 [len]."""
     sb = _blocks(slope.reshape(-1, slope.shape[-1]))
     block_max = sb.abs().amax(-1)
     e = alto_scale_exponent(block_max.unsqueeze(-1))
@@ -343,7 +397,7 @@ def slope_sums(z2: torch.Tensor, activation_func: Callable) -> torch.Tensor:
         _sum(nonzero),
         _sum(rn_flush),
         _sum(sr_zero_prob),
-        torch.tensor(float(block_max.numel()), dtype=torch.float64, device=z2.device),
+        torch.tensor(float(block_max.numel()), dtype=torch.float64, device=slope.device),
         _sum(block_max),
         _sum(block_max > 1),
     ])

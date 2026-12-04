@@ -1,16 +1,18 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Standalone CPU tests of glu_stats_logging, avoiding Megatron/TE/CUDA imports.
+"""Standalone CPU tests of glu_stats_logging, avoiding TE/CUDA imports.
 
 Each piece is checked against an independent reference (the ALTO exponent from its float
 definition, round-to-nearest-even by brute force over the E2M1 grid, stochastic rounding by
-Monte Carlo, relative error by an explicit quantize-dequantize).
+Monte Carlo, relative error by an explicit quantize-dequantize, the learnable gates and their
+slopes by fp64 autograd). Only TestLearnableGates imports Megatron (megatron.core.exp_gates).
 
 Run: python tests/unit_tests/transformer/test_glu_stats_logging_cpu.py
 """
 
 import importlib.util
 import math
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -263,6 +265,134 @@ class TestRecording(unittest.TestCase):
         gs.assign_layer(outer, 7)
         self.assertEqual([m.glu_stats_layer for m in outer.modules() if isinstance(m, Leaf)],
                          [7, 7])
+
+
+def _f64(t, p):
+    """F_p(t) = ((1 + t)^(1-p) - 1) / (1 - p) for t >= 0, in fp64."""
+    l = torch.log1p(t)
+    z = (1.0 - p) * l
+    small = z.abs() < 1e-6
+    zs = torch.where(small, torch.ones_like(z), z)
+    return l * torch.where(small, 1.0 + z * (0.5 + z / 6.0), torch.expm1(zs) / zs)
+
+
+def _h64(u, p_l, p_r):
+    """F_{p_R}(u) for u >= 0, -F_{p_L}(-u) for u < 0; torch.where gives the slope 1 at u = 0."""
+    zero = torch.zeros_like(u)
+    return torch.where(
+        u >= 0, _f64(torch.where(u >= 0, u, zero), p_r), -_f64(torch.where(u < 0, -u, zero), p_l)
+    )
+
+
+class TestLearnableGates(unittest.TestCase):
+    """--exp-gate pglu family: h and the slope use the coefficients of each row's expert."""
+
+    COUNTS = [3, 0, 40, 21]
+    NAMES = ("exp_pglu", "exp_pglu_c", "exp_bglu_p2_c", "exp_pglu_split")
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT))
+        from megatron.core import exp_gates
+
+        cls.exp_gates = exp_gates
+
+    def setUp(self):
+        gs.set_active(False)
+
+    def make_gate(self, name):
+        gate = self.exp_gates.LEARNABLE_GATES[name](num_local_experts=len(self.COUNTS))
+        values = {"b": [1.0, 0.5, -0.7, 2.0], "raw_p": [0.3, 1.0, -1.0, 2.0],
+                  "raw_p_l": [0.3, 1.0, -1.0, 2.0], "raw_p_r": [1.5, -0.5, 0.2, -2.0],
+                  "c": [0.0, 0.1, 0.3, -0.05]}
+        with torch.no_grad():
+            for param_name, param in gate.named_parameters():
+                param.copy_(torch.tensor(values[param_name]))
+        return gate
+
+    def expert_ids(self):
+        return torch.repeat_interleave(torch.arange(len(self.COUNTS)), torch.tensor(self.COUNTS))
+
+    def truth(self, gate, x, ids):
+        """fp64 g(x) and g'(x) (autograd) with each row's coefficients."""
+        def per_row(t):
+            return t.detach().double()[ids].unsqueeze(-1)
+
+        if hasattr(gate, "raw_p_l"):
+            p_l, p_r = F.softplus(per_row(gate.raw_p_l)), F.softplus(per_row(gate.raw_p_r))
+        elif hasattr(gate, "raw_p"):
+            p_l = p_r = F.softplus(per_row(gate.raw_p))
+        else:
+            p_l = p_r = torch.full_like(per_row(gate.b), float(gate.p))
+        b = per_row(gate.b)
+        c = per_row(gate.c) if hasattr(gate, "c") else 0.0
+        x64 = x.double().requires_grad_(True)
+        with torch.enable_grad():
+            g = _h64(x64 - b, p_l, p_r) - _h64(-b, p_l, p_r) + c * x64
+            (slope,) = torch.autograd.grad(g.sum(), x64)
+        return g.detach(), slope
+
+    def test_gate_and_slope_match_fp64(self):
+        ids = self.expert_ids()
+        x = torch.randn(len(ids), 64, generator=torch.Generator().manual_seed(7)) * 3.0
+        x[:, 0] = torch.tensor([1.0, 0.5, -0.7, 2.0])[ids]  # gate input == b
+        for name in self.NAMES:
+            gate = self.make_gate(name)
+            g, slope = gs.learnable_gate_and_slope(gate, x, ids)
+            g_ref, slope_ref = self.truth(gate, x, ids)
+            self.assertLess(((g - g_ref).norm() / g_ref.norm()).item(), 1e-6, name)
+            self.assertLess(((slope - slope_ref).norm() / slope_ref.norm()).item(), 1e-6, name)
+            one_plus_c = torch.ones(len(ids))
+            if hasattr(gate, "c"):
+                one_plus_c += gate.c.detach()[ids]
+            torch.testing.assert_close(slope[:, 0], one_plus_c, msg=name)  # 1 + c at x = b
+
+    def test_recording_uses_each_rows_expert(self):
+        ids = self.expert_ids()
+        gen = torch.Generator().manual_seed(8)
+        fc1 = (torch.randn(len(ids), 2 * 64, generator=gen) * 2.0).bfloat16().requires_grad_(True)
+        for name in self.NAMES:
+            gate = self.make_gate(name)
+            mlp = make_mlp(exp_learnable_gate=name)
+            mlp.exp_gate = gate
+            gs.set_active(True)
+            with gs.forward_scope():
+                gs.observe_fc1(mlp, fc1, tokens_per_expert=self.COUNTS)
+            stats = gs.collect(1, torch.device("cpu"))
+            key = "glu_stats/routed/{}_layer_0"
+
+            with torch.no_grad():
+                h = gate.weighted_glu(fc1.detach(), None, self.COUNTS).double()  # training h
+            self.assertAlmostEqual(stats[key.format("h_rms")], h.square().mean().sqrt().item(),
+                                   places=5, msg=name)
+            ref = reference_qdq_rn(h)
+            relerr = ((ref - h).square().sum() / h.square().sum()).sqrt().item()
+            self.assertAlmostEqual(stats[key.format("h_mxfp4alto_rn_relerr")], relerr, places=4,
+                                   msg=name)
+            _, slope = self.truth(gate, fc1.detach()[:, :64].float(), ids)
+            blkmax = slope.abs().reshape(len(ids), -1, 32).amax(-1)
+            self.assertAlmostEqual(stats[key.format("deadzone_ref_slope_blkmax")],
+                                   blkmax.mean().item(), places=5, msg=name)
+
+    def test_dense_gate_has_one_coefficient_set(self):
+        gate = self.exp_gates.LEARNABLE_GATES["exp_pglu"](num_local_experts=1)
+        mlp = make_mlp(site="dense", exp_learnable_gate="exp_pglu")
+        mlp.exp_gate = gate
+        fc1 = torch.randn(10, 128).bfloat16()
+        gs.set_active(True)
+        with gs.forward_scope():
+            gs.observe_fc1(mlp, fc1)
+        stats = gs.collect(1, torch.device("cpu"))
+        h = gate.weighted_glu(fc1).double()
+        self.assertAlmostEqual(stats["glu_stats/dense/h_rms_layer_0"],
+                               h.square().mean().sqrt().item(), places=5)
+
+    def test_learnable_gate_needs_its_module(self):
+        gs.set_active(True)
+        with gs.forward_scope():
+            gs.observe_fc1(make_mlp(exp_learnable_gate="exp_pglu"), torch.randn(8, 64))
+        self.assertEqual(gs._acc, {})
+        gs.set_active(False)
 
 
 def distributed_worker(rank, rendezvous, data):

@@ -676,7 +676,7 @@ class TEGroupedMLP(MegatronModule):
             )
         if glu_stats_logging.is_active():
             # no fc1 bias, as in the unfused GLU path of bias_act_func
-            glu_stats_logging.observe_fc1(self, fc1_output)
+            glu_stats_logging.observe_fc1(self, fc1_output, tokens_per_expert=tokens_per_expert)
 
         if self.activation_recompute:
             self.activation_checkpoint = tensor_parallel.CheckpointWithoutOutput()

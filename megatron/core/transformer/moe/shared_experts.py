@@ -18,6 +18,7 @@ from megatron.core.tensor_parallel.mappings import (
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
+from megatron.core.transformer import glu_stats_logging
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.moe.moe_utils import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -185,6 +186,8 @@ class SharedExpertMLP(MLP):
                 self.cached_fc1_input
             )
             self.cached_fc1_input = None
+            if glu_stats_logging.is_active():
+                glu_stats_logging.observe_fc1(self, intermediate_parallel, bias_parallel)
 
             if self.config.use_te_activation_func:
                 if bias_parallel is not None:
