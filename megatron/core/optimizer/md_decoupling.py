@@ -1470,7 +1470,7 @@ class MDDecoupling(_MDDecouplingBase):
         glu = getattr(p, "glu_split_dim", None) if self.split_fc1 else None
         if glu not in (None, 0):
             return None
-        if self._is_revived_matrix(p) or getattr(p, "md_rowcol_gain_pull_coeff", 0.0):
+        if getattr(p, "md_rowcol_gain_pull_coeff", 0.0):     # (no gain pull / revive on this branch)
             return None
         is_expert_tp = getattr(p, "expert_tp", False)
         pdim = _tp_partition_dim(p)
@@ -1511,7 +1511,17 @@ class MDDecoupling(_MDDecouplingBase):
             self._gain_lr_buf = torch.zeros((), dtype=torch.float32, device=dev)
             self._gain_bc1_buf = torch.zeros((), dtype=torch.float32, device=dev)
             self._gain_bc2_buf = torch.zeros((), dtype=torch.float32, device=dev)
-        self._gain_lr_buf.fill_(self._gains_lr(group))
+        if self.gains_lr is None:                                     # as _gains_step
+            lr = group["lr"]
+        else:
+            gmax = group.get("max_lr", group["lr"])
+            gmin = group.get("min_lr", 0.0)
+            denom = gmax - gmin
+            coeff = ((group["lr"] - gmin) / denom) if denom > 0 else 1.0
+            coeff = min(1.0, max(0.0, coeff))
+            gains_floor = self.gains_min_lr if self.gains_min_lr is not None else 0.0
+            lr = gains_floor + coeff * (self.gains_lr - gains_floor)
+        self._gain_lr_buf.fill_(lr)
         self._gain_bc1_buf.fill_(1.0 - beta1 ** step)
         self._gain_bc2_buf.fill_(1.0 - beta2 ** step)
         return self._gain_lr_buf, self._gain_bc1_buf, self._gain_bc2_buf
@@ -1592,7 +1602,7 @@ class MDDecoupling(_MDDecouplingBase):
         beta1, beta2 = self.gains_betas
         for n in ("row_gain", "col_gain"):
             _fused_gain_adam(S[n], S[n + "_m"], S[n + "_v"], gain_grads[n], lr_buf, bc1_buf, bc2_buf,
-                             beta1, beta2, self.gains_eps, self.gains_weight_decay, 0.0, False)
+                             beta1, beta2, self.gains_eps, self.gains_weight_decay)
         P.mul_(self._phi(S["row_gain"])[:, :, None])
         P.mul_(self._phi(S["col_gain"])[:, None, :])
 
@@ -1764,6 +1774,12 @@ class MDDecoupling(_MDDecouplingBase):
         if is_output and self.hypersphere_gains_mode_output is not None:
             return self.hypersphere_gains_mode_output
         return self.hypersphere_gains_mode
+
+
+def _tp_partition_dim(p: torch.Tensor) -> Optional[int]:
+    """TP partition dimension of p as _normalize reads it on this branch (partition_dim, -1 -> None)."""
+    partition_dim = getattr(p, "partition_dim", None)
+    return None if partition_dim == -1 else partition_dim
 
 
 try:

@@ -13,16 +13,23 @@ For a GLU  h = z1 * f(z2)  (z2 = gate input, f = the gate, h = input of fc2):
 
   moments    RMS, absmax, crest factor (absmax/RMS), kurtosis E[x^4]/E[x^2]^2
              of z1, z2, f(z2), h and of the gradients dz1, dz2.
-  blk32      per-block kurtosis mean(x^4)/mean(x^2)^2 (about 0) of every 1x32 block along the
-             last dim (the MXFP4 block), for every tensor above and the residual / logits:
-             mean, p50/p90/p99 (from a 248-bin histogram over [1, 32]), max, fraction of
-             blocks above 8 and 16, and the mean block absmax/rms. Tags gate-blk32/...
-             (residual/blk32_..., logits/blk32_...). Bounded by 32; a Gaussian block gives ~2.8.
+  blk32      per-block kurtosis  kappa = mean(x^4) / mean(x^2)^2  of every 1x32 block along the
+             last dim (the MXFP4 block). Moments are taken about 0, not about the block mean,
+             because the FP4 scale comes from the block absmax. 1 <= kappa <= 32; a Gaussian
+             block gives ~2.8. Computed in blk32_stats() for every tensor above and for the
+             residual / logits. Logged per layer as the mean over blocks (.../h_blk32_kurtosis),
+             p50/p90/p99 (from a 248-bin histogram over [1, 32]), max, fraction of blocks above
+             8 and 16, and the mean block absmax/rms. Tags gate-blk32/... (residual/blk32_...,
+             logits/blk32_...).
   mxfp4alto  MXFP4 exactly as the training emulation applies it (mxfp4_emulation: alto e8m0
-             scale from the block amax in the tensor's dtype, 1x32 along the last dim): RN flush
-             fraction and relerr, and for stochastic rounding (what the alto recipe uses on
-             gradients) the mean probability that a non-zero element becomes 0 and the
-             expected relerr, both analytic (no sampling). For h and dz2.
+             scale from the block amax in the tensor's dtype, 1x32 along the last dim), computed
+             in _record_mxfp4_alto() for h and dz2. Logged per layer:
+               RN flush     share of non-zero elements that round-to-nearest sends to 0
+               RN relerr    sqrt( sum (Q_RN(x) - x)^2 / sum x^2 )  over all elements of the layer
+               SR zero prob mean probability that stochastic rounding (what the alto recipe
+                            uses on gradients) sends a non-zero element to 0
+               SR relerr    sqrt( E[sum (Q_SR(x) - x)^2] / sum x^2 )
+             The SR quantities are exact expectations (no sampling).
   fp4blk     dead zone relative to each 1x32 block's OWN largest slope |f'(z2)| (the dgrad block
              of dz2) with the real alto scale: fraction of slopes RN would flush, mean SR
              zero probability; plus the mean block-max slope and the fraction of blocks whose max
@@ -157,13 +164,14 @@ def blk32_maxmed(cf):
 
 
 def _mx_scaled(x):
-    """x [..., D] (training dtype) -> (blocks of x in fp32, blocks of x / 2^e) with the e8m0
-    exponent e of the training emulation (scale rule "alto", 1x32 along D, amax in x's dtype)."""
+    """Blocks of x scaled as the training emulation does before FP4 rounding.
+    x [..., D] in the training dtype (the block amax is read in that dtype, as in training).
+    Returns (y, scale), both fp32: y = x / 2^e in blocks [..., D/32, 32] and scale = 2^e
+    [..., D/32, 1], with e the e8m0 exponent of scale rule "alto" (1x32 along D)."""
     from megatron.core.mxfp4_emulation import scale_exponent
     xb = _blocks(x, _BLK)
     e = scale_exponent(xb.abs().amax(-1, keepdim=True), "alto")
-    xf = xb.float()
-    return xf, xf * torch.exp2(-e), torch.exp2(e)
+    return xb.float() * torch.exp2(-e), torch.exp2(e)
 
 
 def mx_round_stats(y):
@@ -358,7 +366,80 @@ def _hist(key, layer, h):
     t[_slot(layer)] += h
 
 
+def _record_blk32(prefix, layer, cf):
+    """Per-block kurtosis / crest of one fp32 chunk; turned into h_blk32_kurtosis etc. in _metrics."""
+    n, ksum, crsum, kmax, hist = blk32_stats(cf)
+    _add(prefix + "/blk/n", layer, n)
+    _add(prefix + "/blk/ksum", layer, ksum)
+    _add(prefix + "/blk/crsum", layer, crsum)
+    _max(prefix + "/blk/kmax", layer, kmax)
+    _hist(prefix + "/blk/hist", layer, hist)
+
+
+def _record_blk32_maxmed(prefix, layer, cf):
+    """Per-block max|x| / median|x| of one fp32 chunk."""
+    n, hist, above = blk32_maxmed(cf)
+    _add(prefix + "/mm/n", layer, n)
+    _hist(prefix + "/mm/hist", layer, hist)
+    for t, v in above.items():
+        _add(f"{prefix}/mm/gt{t:g}", layer, v)
+
+
+def _record_mxfp4_alto(prefix, layer, c):
+    """MXFP4 as the training emulation applies it (alto scale; RN in the forward, SR on
+    gradients) to one chunk c in the training dtype. Accumulates the squared errors in units of
+    x; _metrics divides by the layer's sum of x^2 (prefix/sumsq) to get the relative error."""
+    y, scale = _mx_scaled(c)
+    nonzero, rn_flush, sr_pzero, sr_var, rn_err2 = mx_round_stats(y)
+    s2 = scale * scale                                  # back from units of the block scale
+    _add(f"{prefix}/mxa/nonzero", layer, nonzero.sum(dtype=torch.float64))
+    _add(f"{prefix}/mxa/rn_flushed", layer, rn_flush.sum(dtype=torch.float64))
+    _add(f"{prefix}/mxa/sr_pzero", layer, sr_pzero.sum(dtype=torch.float64))
+    _add(f"{prefix}/mxa/rn_errsq", layer, (rn_err2 * s2).sum(dtype=torch.float64))
+    _add(f"{prefix}/mxa/sr_errsq", layer, (sr_var * s2).sum(dtype=torch.float64))
+
+
+def _record_fake_quant(prefix, layer, cf, tmax):
+    """Flush fraction and squared error of the simulated FP8 / MXFP4 (floor scale) / NVFP4
+    recipes (fake_quant) on one fp32 chunk; tmax = tensor absmax (NVFP4 tensor scale)."""
+    for fmt in FORMATS:
+        xb, q = fake_quant(cf, fmt, tmax)
+        nz = xb != 0
+        _add(f"{prefix}/{fmt}/nonzero", layer, nz.sum(dtype=torch.float64))
+        _add(f"{prefix}/{fmt}/flushed", layer, (nz & (q == 0)).sum(dtype=torch.float64))
+        _add(f"{prefix}/{fmt}/errsq", layer, (q - xb).pow(2).sum(dtype=torch.float64))
+        if fmt == "nvfp4":
+            bmax = xb.abs().amax(-1)
+            s_b = (bmax / (6.0 * (tmax / (_FP8_MAX * 6.0)).clamp(min=1e-30))).to(
+                torch.float8_e4m3fn).float()
+            live = bmax > 0
+            _add(f"{prefix}/nvfp4/blocks", layer, live.sum(dtype=torch.float64))
+            _add(f"{prefix}/nvfp4/scale_underflow", layer,
+                 (live & (s_b == 0)).sum(dtype=torch.float64))
+            _add(f"{prefix}/nvfp4/scale_subnormal", layer,
+                 (live & (s_b > 0) & (s_b < _FP8_SUBNORMAL)).sum(dtype=torch.float64))
+
+
+def _record_max_over_median(prefix, layer, x2, tmax):
+    """max|x| / median|x| of the whole tensor (median of a uniform random 1M-element subsample;
+    a fixed stride would alias with the row length and pick whole columns)."""
+    flat = x2.reshape(-1)
+    if flat.numel() > _MEDIAN_SAMPLE:
+        flat = flat[torch.randint(flat.numel(), (_MEDIAN_SAMPLE,), device=flat.device,
+                                  generator=_gen())]
+    med = flat.abs().float().median()
+    if med > 0:
+        r = tmax / med
+        _add(prefix + "/mom_sum", layer, r.double())
+        _add(prefix + "/mom_n", layer, 1.0)
+        _max(prefix + "/mom_max", layer, r)
+
+
 def _tensor_stats(prefix, layer, x, quant=False):
+    """Accumulate the statistics of tensor x [..., D] (D = hidden units, the MXFP4 block axis)
+    for one (prefix, layer): moments and per-block kurtosis always; with quant=True (h and dz2)
+    also max/median and the MXFP4 / FP8 / NVFP4 rounding statistics. Works in chunks of
+    _CHUNK elements to bound the fp32 temporaries."""
     x2 = x.detach().reshape(-1, x.shape[-1])
     if x2.numel() == 0:
         return
@@ -366,60 +447,18 @@ def _tensor_stats(prefix, layer, x, quant=False):
     _max(prefix + "/absmax", layer, tmax)
     _add(prefix + "/count", layer, float(x2.numel()))
     if quant:
-        flat = x2.reshape(-1)
-        if flat.numel() > _MEDIAN_SAMPLE:   # uniform random subsample: a fixed stride aliases
-            flat = flat[torch.randint(flat.numel(), (_MEDIAN_SAMPLE,), device=flat.device,
-                                      generator=_gen())]      # with the row length (columns)
-        med = flat.abs().float().median()
-        if med > 0:
-            r = tmax / med
-            _add(prefix + "/mom_sum", layer, r.double())
-            _add(prefix + "/mom_n", layer, 1.0)
-            _max(prefix + "/mom_max", layer, r)
+        _record_max_over_median(prefix, layer, x2, tmax)
     for c in x2.split(max(1, _CHUNK // x2.shape[-1])):
         cf = c.float()
         sq = cf * cf
-        _add(prefix + "/sumsq", layer, sq.sum(dtype=torch.float64))
+        _add(prefix + "/sumsq", layer, sq.sum(dtype=torch.float64))   # denominator of relerr
         _add(prefix + "/sum4", layer, (sq * sq).sum(dtype=torch.float64))
         del sq
-        n, ks, cs, km, hb = blk32_stats(cf)
-        _add(prefix + "/blk/n", layer, n)
-        _add(prefix + "/blk/ksum", layer, ks)
-        _add(prefix + "/blk/crsum", layer, cs)
-        _max(prefix + "/blk/kmax", layer, km)
-        _hist(prefix + "/blk/hist", layer, hb)
+        _record_blk32(prefix, layer, cf)
         if quant:
-            nm, hm, gt = blk32_maxmed(cf)
-            _add(prefix + "/mm/n", layer, nm)
-            _hist(prefix + "/mm/hist", layer, hm)
-            for t, v in gt.items():
-                _add(f"{prefix}/mm/gt{t:g}", layer, v)
-            # MXFP4 as the training emulation does it (alto scale, RN forward / SR gradients)
-            _, y, s = _mx_scaled(c)
-            nz, fl, pz, var, e2 = mx_round_stats(y)
-            s2 = s * s
-            _add(f"{prefix}/mxa/nonzero", layer, nz.sum(dtype=torch.float64))
-            _add(f"{prefix}/mxa/rn_flushed", layer, fl.sum(dtype=torch.float64))
-            _add(f"{prefix}/mxa/sr_pzero", layer, pz.sum(dtype=torch.float64))
-            _add(f"{prefix}/mxa/sr_errsq", layer, (var * s2).sum(dtype=torch.float64))
-            _add(f"{prefix}/mxa/rn_errsq", layer, (e2 * s2).sum(dtype=torch.float64))
-            del y, nz, fl, pz, var, e2
-            for fmt in FORMATS:
-                xb, q = fake_quant(cf, fmt, tmax)
-                nz = xb != 0
-                _add(f"{prefix}/{fmt}/nonzero", layer, nz.sum(dtype=torch.float64))
-                _add(f"{prefix}/{fmt}/flushed", layer, (nz & (q == 0)).sum(dtype=torch.float64))
-                _add(f"{prefix}/{fmt}/errsq", layer, (q - xb).pow(2).sum(dtype=torch.float64))
-                if fmt == "nvfp4":
-                    bmax = xb.abs().amax(-1)
-                    s_b = (bmax / (6.0 * (tmax / (_FP8_MAX * 6.0)).clamp(min=1e-30))).to(
-                        torch.float8_e4m3fn).float()
-                    live = bmax > 0
-                    _add(f"{prefix}/nvfp4/blocks", layer, live.sum(dtype=torch.float64))
-                    _add(f"{prefix}/nvfp4/scale_underflow", layer,
-                         (live & (s_b == 0)).sum(dtype=torch.float64))
-                    _add(f"{prefix}/nvfp4/scale_subnormal", layer,
-                         (live & (s_b > 0) & (s_b < _FP8_SUBNORMAL)).sum(dtype=torch.float64))
+            _record_blk32_maxmed(prefix, layer, cf)
+            _record_mxfp4_alto(prefix, layer, c)    # c, not cf: the scale reads amax in x's dtype
+            _record_fake_quant(prefix, layer, cf, tmax)
 
 
 def _unit_stats(site, layer, z2, h, gate_fn, tokens_per_expert):
@@ -451,7 +490,7 @@ def _unit_stats(site, layer, z2, h, gate_fn, tokens_per_expert):
         # dead zone relative to each block's own largest slope (1x32 along the hidden units of
         # one token = the dgrad block layout of dz2), with the real e8m0 scale: RN flush and
         # the probability that SR sends the slope factor to 0. Plus the mean block-max slope.
-        _, ys, _ = _mx_scaled(gp)
+        ys, _ = _mx_scaled(gp)
         nzs, fls, pzs, _, _ = mx_round_stats(ys)
         _add(f"{site}/z2/fpblk_n", layer, nzs.sum(dtype=torch.float64))
         _add(f"{site}/z2/fpblk_rn", layer, fls.sum(dtype=torch.float64))
@@ -769,6 +808,7 @@ def _metrics(S, M, V):
                 put(site, f"{tensor}/kurtosis", l, (S[prefix + "/sum4"][l] / c) / ms ** 2)
             nb = S.get(prefix + "/blk/n")
             if nb is not None and nb[l] > 0:          # per-block (1x32) kurtosis / crest
+                # mean over all non-zero blocks of the layer (all ranks, all micro-batches)
                 put(site, f"{tensor}/blk32_kurtosis", l, S[prefix + "/blk/ksum"][l] / nb[l])
                 put(site, f"{tensor}/blk32_amax_over_rms", l, S[prefix + "/blk/crsum"][l] / nb[l])
                 put(site, f"{tensor}/blk32_kurtosis_max", l, M[prefix + "/blk/kmax"][l])
@@ -803,7 +843,7 @@ def _metrics(S, M, V):
             if nz is not None and nz[l] > 0:
                 put(site, f"{tensor}/mxfp4alto_rn_flush", l, S[f"{prefix}/mxa/rn_flushed"][l] / nz[l])
                 put(site, f"{tensor}/mxfp4alto_sr_zero_prob", l, S[f"{prefix}/mxa/sr_pzero"][l] / nz[l])
-                if S[prefix + "/sumsq"][l] > 0:
+                if S[prefix + "/sumsq"][l] > 0:       # relerr = sqrt(sum (Q(x) - x)^2 / sum x^2)
                     for r in ("rn", "sr"):
                         put(site, f"{tensor}/mxfp4alto_{r}_relerr", l,
                             math.sqrt(S[f"{prefix}/mxa/{r}_errsq"][l] / S[prefix + "/sumsq"][l]))

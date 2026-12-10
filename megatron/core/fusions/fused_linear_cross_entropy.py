@@ -10,9 +10,14 @@ bf16) for the input-gradient and weight-gradient GEMMs.
 Here the tokens are processed in chunks of CHUNK rows. Per chunk:
   logits_c = h_c · Wᵀ      bf16 GEMM into one [CHUNK, V] buffer that every chunk reuses
   one Triton kernel, one program per row (3 reads of the row, 1 write, in place):
-      m = max_j l_j,  e_j = exp(l_j - m),  S = Σ e_j,  S_o = Σ_{j≠t} e_j          (fp32)
-      loss = softplus(log S_o - (l_t - m))     (as fused_vocab_parallel_cross_entropy)
-      grad_j = e_j / S (j ≠ t),  grad_t = -S_o / S,  times loss_mask   -> written over logits_c
+      m = max_j l_j,  e_j = exp(l_j - m),  S = Σ e_j                                (fp32)
+      loss = log S - (l_t - m)
+      grad_j = e_j / S - [j = t],  times loss_mask                    -> written over logits_c
+  This is the arithmetic of fused_vocab_parallel_cross_entropy on this branch (Megatron before
+  "Keep the cross entropy loss and target gradient of confident tokens", 646c99532), which all runs
+  of this branch used: once l_t - m leads the other terms by more than ~16.6, S rounds to 1 and the
+  loss and the target gradient are exactly 0. (Upstream main computes softplus(log S_o - (l_t - m))
+  and -S_o / S with S_o = Σ_{j≠t} e_j instead.)
   dh_c = grad_c · W        bf16 GEMM
   dW_buf += grad_cᵀ · h_c  fp32 accumulation (wgrad_gemm_accum_fp32 when available)
 
@@ -66,28 +71,24 @@ def _ce_rows_kernel():
             x = tl.load(base + v0 + offs, mask=v0 + offs < V, other=float("-inf")).to(tl.float32)
             mx = tl.maximum(mx, x)
         m = tl.max(mx, axis=0)
-        # pass 2: sums of exp(l - m), over all entries and over all entries but the target
+        # pass 2: sum of exp(l - m)
         s_all = tl.zeros((BLOCK_V,), tl.float32)
-        s_oth = tl.zeros((BLOCK_V,), tl.float32)
         for v0 in range(0, V, BLOCK_V):
             idx = v0 + offs
             x = tl.load(base + idx, mask=idx < V, other=float("-inf")).to(tl.float32)
-            e = tl.exp(x - m)
-            s_all += e
-            s_oth += tl.where(idx == t, 0.0, e)
+            s_all += tl.exp(x - m)
         S = tl.sum(s_all, axis=0)
-        So = tl.sum(s_oth, axis=0)
         lt = tl.load(base + t).to(tl.float32)
-        z = tl.log(So) - (lt - m)
-        loss = tl.where(z > 20.0, z, tl.log(1.0 + tl.exp(z)))  # softplus (torch: threshold 20)
+        # as VocabParallelCrossEntropy.calculate_cross_entropy_loss: log(sum exp) - predicted logit
+        loss = tl.log(S) - (lt - m)
         tl.store(loss_ptr + row, loss)
-        # pass 3: gradient (softmax, target entry -S_o / S) times the loss mask, over the logits
-        inv = 1.0 / S
-        tgrad = -So * inv
+        # pass 3: gradient (softmax, minus 1 at the target, as calculate_gradients) times the
+        # loss mask, over the logits
         for v0 in range(0, V, BLOCK_V):
             idx = v0 + offs
             x = tl.load(base + idx, mask=idx < V, other=0.0).to(tl.float32)
-            gr = tl.where(idx == t, tgrad, tl.exp(x - m) * inv) * w
+            sm = tl.exp(x - m) / S
+            gr = tl.where(idx == t, sm - 1.0, sm) * w
             tl.store(base + idx, gr.to(logits_ptr.dtype.element_ty), mask=idx < V)
 
     _KERNEL = ce_rows

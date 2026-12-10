@@ -791,7 +791,7 @@ BGLUCS_GATES = {f"exp_bglu_p{_f(p)}_cs": type(f"ExpBGLUCS_p{_f(p)}", (ExpBGLUCS,
 # ---- exp_pglu_lr: PGLU with separate tail exponents left and right of the peak --------------------------------
 # g'(x) = (1 + (b - x))^-pL for x < b,  (1 + (x - b))^-pR for x >= b   (= 1 at x = b from both sides: continuous)
 # g(x)  = H(x - b) - H(-b),  H(u) = F_pL(u) (u < 0), F_pR(u) (u >= 0);  pL = pR is exactly exp_pglu.
-# (optional-project/docs/PGLU_SIGN_SPLIT.md, section 3.) Same numerics as the pglu kernels: when x and 0 lie on the
+# (optional-project/docs/PGLU_SIGN_SPLIT.md, section 2.) Same numerics as the pglu kernels: when x and 0 lie on the
 # same side of b both terms use one exponent, the "-b side" exponent ps = pL if b > 0 else pR, and the
 # cancellation-free form applies unchanged (coefficient table of ps); otherwise the element's own exponent
 # pe = pL if x < b else pR enters F_pe(x - b), and ps only enters the constant C = F_ps(-b).
@@ -927,6 +927,244 @@ class ExpPGLULR(_PGLUFamilyGate):
         return _pglu_lr_eval(xs.float(), cr)[0].to(x.dtype).reshape(x.shape)
 
 
+# ---- left-power gate (exp_pglu_l): identity right of the peak, learnable tail exponent left of it -----------------
+# Per expert: p = softplus(rho) > 0 and b (fp32, keep_fp32); split PGLU with p_R fixed at 0. With u = x - b:
+#     g'(x) = 1 (u >= 0),  (1 + |u|)^-p (u < 0);   G(u) = u (u >= 0),  F_p(u) (u < 0);   g(x) = G(x - b) - G(-b),
+# F_p as exp_pglu (F_p(u) = -((1 - u)^q - 1)/q = -l exprel(q l), l = ln(1 - u), q = 1 - p, for u < 0), and the pglu
+# coefficient table (p, b, C = F_p(-b), s, B = 1 + |b|, B^q, K = B^-p, ln B, dC/dp). G(-b) = C for b > 0, -b for b <= 0.
+# Every case adds terms of one sign only:
+#     b > 0,  x < b:   g = -B^q L exprel(q L),  L = ln(1 + w), w = -x / B   (pglu's same-side form, no cancellation)
+#     b <= 0, x < b:   g = b - l exprel(q l),   l = ln(1 - u)                (b <= 0, F_p(u) < 0)
+#     b > 0,  x >= b:  g = u - C                                             (u >= 0, -C > 0)
+#     b <= 0, x >= b:  g = x
+# dg/db = K' - g'(x) (K' = K for b > 0, 1 for b <= 0; left of b: K' (1 - (1 + w)^-p) with its series near 0);
+# dg/dp = B^q L (ln B exprel(q L) + L phi(q L)) | l^2 phi(q l) | -dC/dp | 0, with phi = d exprel / dz (as exp_pglu).
+def _pglu_l_eval(x, cr):
+    p, b, c, s, bb, bq = (cr[..., i:i + 1] for i in range(6))
+    u = x - b
+    left = u < 0
+    pos = b > 0
+    same = pos & left
+    w = torch.where(same, -x / bb, torch.clamp(-u, min=0.0))
+    l = torch.log1p(w)
+    z = (1.0 - p) * l
+    ex, em1 = _exprel(z)
+    gate = torch.where(left, torch.where(pos, -bq * l * ex, b - l * ex), torch.where(pos, u - c, x))
+    return gate, left, pos, same, l, z, em1, ex
+
+
+def _pglu_l_fwd(g, v, cr, prob):
+    gate = _pglu_l_eval(g.float(), cr)[0]
+    return (gate * v.float() * prob).to(g.dtype)
+
+
+def _pglu_l_bwd(dh, g, v, cr, prob):
+    vf, dhf = v.float(), dh.float()
+    gate, left, pos, same, l, z, em1, ex = _pglu_l_eval(g.float(), cr)
+    p, bq, k, lb, dc_dp = (cr[..., i:i + 1] for i in (0, 5, 6, 7, 8))
+    d_out = dhf * prob
+    d_v = (d_out * gate).to(g.dtype)
+    dgate = d_out * vf
+    zp = -p * l
+    gp1 = torch.exp(zp)                                 # (1 + w)^-p
+    kl = torch.where(pos, k, torch.ones_like(k))        # G'(-b)
+    one = torch.ones_like(gp1)
+    gp = torch.where(left, torch.where(pos, k * gp1, gp1), one)            # g'(x)
+    d_g = (dgate * gp).to(g.dtype)
+    phi = _phi(z, em1)
+    dg_dp = torch.where(left, torch.where(pos, bq * l * (lb * ex + l * phi), l * l * phi),
+                        torch.where(pos, -dc_dp.expand_as(l), torch.zeros_like(l)))
+    om = torch.where(zp.abs() < 0.5, -zp * _exprel_series(zp), 1.0 - gp1)     # 1 - (1 + w)^-p
+    dg_db = torch.where(left, kl * om, torch.where(pos, (k - 1.0).expand_as(l), torch.zeros_like(l)))
+    dprob = (gate * vf * dhf).sum(-1, keepdim=True)
+    sums = torch.stack([(dgate * dg_dp).sum(-1), (dgate * dg_db).sum(-1)], -1)
+    return d_g, d_v, dprob, sums
+
+
+class _WeightedPGLUL(torch.autograd.Function):
+    """h = bf16(g(y_gate) * y_value * prob) for exp_pglu_l over expert-sorted rows (segments of `counts`)."""
+
+    @staticmethod
+    def forward(ctx, y, prob, raw_p, b, counts):
+        g, v = torch.chunk(y, 2, dim=-1)
+        pr = prob.float() if prob is not None else _one(y.device)
+        cr = _rows(pglu_coefficients(raw_p, b), counts, y.shape[0])
+        h = _fused(_pglu_l_fwd)(g, v, cr, pr)
+        ctx.save_for_backward(y, prob, raw_p, b)
+        ctx.counts = counts
+        return h
+
+    @staticmethod
+    def backward(ctx, dh):
+        y, prob, raw_p, b = ctx.saved_tensors
+        pr = prob.float() if prob is not None else _one(y.device)
+        cr = _rows(pglu_coefficients(raw_p, b), ctx.counts, y.shape[0])
+        g, v = torch.chunk(y, 2, dim=-1)
+        d_g, d_v, dprob, sums = _fused(_pglu_l_bwd)(dh, g, v, cr, pr)
+        d_raw, d_b = pglu_param_grads(raw_p, segment_sum(sums, ctx.counts))
+        dprob = dprob.to(prob.dtype).reshape(prob.shape) if prob is not None and ctx.needs_input_grad[1] else None
+        return torch.cat([d_g, d_v], dim=-1), dprob, d_raw.to(raw_p.dtype), d_b.to(b.dtype), None
+
+
+class ExpPGLUL(_PGLUFamilyGate):
+    """Identity right of the peak b, slope (1 + |x - b|)^-p left of it; learnable p = softplus(rho) and b per expert
+    (split PGLU with p_R = 0). Init p = 1, b = 1. fp32 parameters (keep_fp32), fused kernels as exp_pglu."""
+
+    def __init__(self, config=None, p_init=1.0, b_init=1.0, num_local_experts=1):
+        super().__init__(config, num_local_experts)
+        self.raw_p = self._param(torch.log(torch.expm1(torch.tensor(float(p_init)))).item(), keep_fp32=True)
+        self.b = self._param(b_init, keep_fp32=True)
+
+    def coefficients(self):
+        return {"pL": F.softplus(self.raw_p.float()), "b": self.b.float()}
+
+    def weighted_glu(self, y, probs=None, tokens_per_expert=None):
+        counts = self._counts(y.shape[0], tokens_per_expert)
+        return _WeightedPGLUL.apply(y, probs, self.raw_p, self.b, counts)
+
+    def forward(self, x, tokens_per_expert=None, expert_ids=None):
+        """The gate alone, g(x) in x.dtype, fp32 inside (analysis: --log-glu-stats; no parameter gradients)."""
+        coef = pglu_coefficients(self.raw_p, self.b)
+        if expert_ids is not None:
+            cr = coef.index_select(0, expert_ids.long())
+        elif self.num_local_experts == 1:
+            cr = coef
+        else:
+            cr = _rows(coef, self._counts(x.shape[0], tokens_per_expert), x.shape[0])
+        xs = x.unsqueeze(-1) if x.dim() == 1 else x
+        return _pglu_l_eval(xs.float(), cr)[0].to(x.dtype).reshape(x.shape)
+
+
+# ---- floored gate (exp_floorglu_p0.75): identity right of the peak, power-3/4 drop to a floor c left of it ------
+# Per expert: peak position b and floor c = sigmoid(gamma) in (0, 1), tail exponent fixed at p = 3/4
+# (derivation and fit to the learned split PGLU: optional-project docs/PGLU_SIGN_SPLIT.md, section 3).
+# With u = x - b, w = 1 + max(-u, 0), q = w^(1/4) (two square roots), q0 = (1 + max(b, 0))^(1/4):
+#     g'(x) = 1                      (u >= 0),     c + (1 - c) / q^3      (u < 0)
+#     G(u)  = u                      (u >= 0),     c u - 4 (1 - c)(q - 1) (u < 0),     g(x) = G(x - b) - G(-b)
+# No exp / log / pow. With n(q) = 4 / ((q + 1)(q^2 + 1)) (so q - 1 = (q^4 - 1) n(q) / 4), m = 4 / ((q0 + q)(q0^2 + q^2))
+# (so q0 - q = x m / 4), n0 = n(q0), every case adds terms of one sign only (no cancellation anywhere):
+#     b > 0,  x < b:   g = x (m + c (1 - m))                   H = dg/dc = x (1 - m)
+#     b > 0,  x >= b:  g = u + b (c + (1 - c) n0)               H = D = b (1 - n0)       [-G(-b) = b (c + (1-c) n0) >= 0]
+#     b <= 0, x < b:   g = b + u (c + (1 - c) n(q))             H = u (1 - n(q))         [b <= 0, u < 0]
+#     b <= 0, x >= b:  g = x                                    H = 0
+#     dg/db = K - g'(x),  K = G'(-b) = c + (1 - c) / q0^3 (b > 0), 1 (b <= 0);   dg/dgamma = H c (1 - c).
+# (Writing every case as x - (1 - c) H instead cancels where |g| << |x|: ~40 fp32 ulps at c = 0.001, b = 10, x = -500.)
+# Numerics as the pglu kernels: fp32 from the bf16 fc1 output to h, rounded to bf16 once; analytic backward with
+# d(y_gate), d(y_value) rounded once each; per-expert parameter gradients as fp64 segment sums; b and gamma fp32.
+FLOOR_NCOEF = 7          # b, c, q0, D = b (1 - n0), K, b > 0, -G(-b) = b (c + (1 - c) n0)
+
+
+def _floor_coefficients(raw_c, b):
+    bf = b.float()
+    c = torch.sigmoid(raw_c.float())
+    pos = bf > 0
+    q0 = torch.sqrt(torch.sqrt(1.0 + bf.clamp(min=0.0)))
+    n0 = 4.0 / ((q0 + 1.0) * (q0 * q0 + 1.0))
+    d = torch.where(pos, bf * (1.0 - n0), torch.zeros_like(bf))
+    k = torch.where(pos, c + (1.0 - c) / (q0 * q0 * q0), torch.ones_like(bf))
+    g0 = torch.where(pos, bf * (c + (1.0 - c) * n0), torch.zeros_like(bf))
+    return torch.stack([bf, c, q0, d, k, pos.float(), g0], dim=-1)
+
+
+def floor_coefficients(raw_c, b):
+    """Per-expert table [E, FLOOR_NCOEF] fp32 (one fused kernel)."""
+    return _fused(_floor_coefficients)(raw_c, b)
+
+
+def _floor_eval(x, cr):
+    """fp32 gate input x, coefficient rows cr [.., 6] -> (gate, slope g', H = dg/dc, K)."""
+    b, c, q0, d, k, pos, g0 = (cr[..., i:i + 1] for i in range(FLOOR_NCOEF))
+    u = x - b
+    left = u < 0
+    q = torch.sqrt(torch.sqrt(1.0 - torch.clamp(u, max=0.0)))
+    q2 = q * q
+    bp = pos > 0
+    m = 4.0 / ((q0 + q) * (q0 * q0 + q2))
+    n = 4.0 / ((q + 1.0) * (q2 + 1.0))
+    hc = torch.where(left, torch.where(bp, x * (1.0 - m), u * (1.0 - n)), torch.where(bp, d, torch.zeros_like(x)))
+    gate = torch.where(left, torch.where(bp, x * (m + c * (1.0 - m)), b + u * (c + (1.0 - c) * n)),
+                       torch.where(bp, u + g0, x))
+    slope = torch.where(left, c + (1.0 - c) / (q2 * q), torch.ones_like(x))
+    return gate, slope, hc, k
+
+
+def _floor_fwd(g, v, cr, prob):
+    gate = _floor_eval(g.float(), cr)[0]
+    return (gate * v.float() * prob).to(g.dtype)
+
+
+def _floor_bwd(dh, g, v, cr, prob):
+    vf, dhf = v.float(), dh.float()
+    gate, slope, hc, k = _floor_eval(g.float(), cr)
+    d_out = dhf * prob
+    d_v = (d_out * gate).to(g.dtype)
+    dgate = d_out * vf
+    d_g = (dgate * slope).to(g.dtype)
+    dprob = (gate * vf * dhf).sum(-1, keepdim=True)
+    sums = torch.stack([(dgate * (k - slope)).sum(-1), (dgate * hc).sum(-1)], -1)     # dL/db, dL/dc per row
+    return d_g, d_v, dprob, sums
+
+
+class _WeightedFloorGLU(torch.autograd.Function):
+    """h = bf16(g(y_gate) * y_value * prob) for exp_floorglu over expert-sorted rows (segments of `counts`)."""
+
+    @staticmethod
+    def forward(ctx, y, prob, raw_c, b, counts):
+        g, v = torch.chunk(y, 2, dim=-1)
+        pr = prob.float() if prob is not None else _one(y.device)
+        cr = _rows(floor_coefficients(raw_c, b), counts, y.shape[0])
+        h = _fused(_floor_fwd)(g, v, cr, pr)
+        ctx.save_for_backward(y, prob, raw_c, b)
+        ctx.counts = counts
+        return h
+
+    @staticmethod
+    def backward(ctx, dh):
+        y, prob, raw_c, b = ctx.saved_tensors
+        pr = prob.float() if prob is not None else _one(y.device)
+        cr = _rows(floor_coefficients(raw_c, b), ctx.counts, y.shape[0])
+        g, v = torch.chunk(y, 2, dim=-1)
+        d_g, d_v, dprob, sums = _fused(_floor_bwd)(dh, g, v, cr, pr)
+        tot = segment_sum(sums, ctx.counts)
+        sc = torch.sigmoid(raw_c.double())
+        d_b = tot[:, 0].float().to(b.dtype)
+        d_c = (tot[:, 1] * sc * (1.0 - sc)).float().to(raw_c.dtype)
+        dprob = dprob.to(prob.dtype).reshape(prob.shape) if prob is not None and ctx.needs_input_grad[1] else None
+        return torch.cat([d_g, d_v], dim=-1), dprob, d_c, d_b, None
+
+
+class ExpFloorGLU(_PGLUFamilyGate):
+    """Identity right of the peak b, slope c + (1 - c)(1 + |x - b|)^-3/4 left of it (p = 3/4 fixed); learnable b and
+    floor c = sigmoid(gamma) per expert (fp32, keep_fp32). g(0) = 0, g' >= c, g'(b) = 1. Init b = 1, c = 0.1.
+    Fused kernels as exp_pglu (h rounded to bf16 once, analytic backward); no exp / log / pow."""
+
+    p = 0.75
+
+    def __init__(self, config=None, b_init=1.0, c_init=0.1, num_local_experts=1):
+        super().__init__(config, num_local_experts)
+        self.raw_c = self._param(math.log(c_init / (1.0 - c_init)), keep_fp32=True)
+        self.b = self._param(b_init, keep_fp32=True)
+
+    def coefficients(self):
+        return {"c": torch.sigmoid(self.raw_c.float()), "b": self.b.float()}
+
+    def weighted_glu(self, y, probs=None, tokens_per_expert=None):
+        counts = self._counts(y.shape[0], tokens_per_expert)
+        return _WeightedFloorGLU.apply(y, probs, self.raw_c, self.b, counts)
+
+    def forward(self, x, tokens_per_expert=None, expert_ids=None):
+        """The gate alone, g(x) in x.dtype, fp32 inside (analysis: --log-glu-stats; no parameter gradients)."""
+        coef = floor_coefficients(self.raw_c, self.b)
+        if expert_ids is not None:
+            cr = coef.index_select(0, expert_ids.long())
+        elif self.num_local_experts == 1:
+            cr = coef
+        else:
+            cr = _rows(coef, self._counts(x.shape[0], tokens_per_expert), x.shape[0])
+        xs = x.unsqueeze(-1) if x.dim() == 1 else x
+        return _floor_eval(xs.float(), cr)[0].to(x.dtype).reshape(x.shape)
+
+
 class ExpXRLGLU(_PerExpertGate):
     """Learnable negative-dip depth alpha (expanded-range trick on RLGLU), per expert: g'
     stretched from (0,1) to (-alpha,1). g(0) = 0; alpha = 0 is exp_l0m0.5r1_p1_b0 (RLGLU)."""
@@ -951,7 +1189,8 @@ def exp_ssglu(x):  return x * (0.5 + 0.5 * F.softsign(x))
 # ---- master registry: name -> callable (or class) ----------------------------
 GATES = {name: fn for name, (fn, _) in BUILDER_GATES.items()}
 LEARNABLE_GATES = {"exp_pglu": ExpPGLU, "exp_xrlglu": ExpXRLGLU, **BGLU_GATES,
-                   "exp_pglu_c": ExpPGLUC, **BGLUC_GATES, **BGLUCS_GATES, "exp_pglu_lr": ExpPGLULR}
+                   "exp_pglu_c": ExpPGLUC, **BGLUC_GATES, **BGLUCS_GATES, "exp_pglu_lr": ExpPGLULR,
+                   "exp_floorglu_p0.75": ExpFloorGLU, "exp_pglu_l": ExpPGLUL}
 GATES.update(exp_arglu=exp_arglu, **LEARNABLE_GATES,
              exp_swiglu=exp_swiglu, exp_situ=exp_situ, exp_ssglu=exp_ssglu)
 
