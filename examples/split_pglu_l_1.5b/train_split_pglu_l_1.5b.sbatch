@@ -110,6 +110,8 @@ if [ -n "${DRY_RUN:-}" ]; then printf '%s\n' "${ARGS[@]}"; exit 0; fi
 # ── environment (as set by the launcher for job 4109615) ──────────────────────────────────────────────────────
 # Gain of the pre-MLP RMSNorm frozen at 1 ("gamma1premlp"); read by megatron/training.
 export NORM_FREEZE=pre_mlp_layernorm.weight,mlp.linear_fc1.layer_norm_weight
+# Skip registering each checkpoint as a wandb artifact (the wandb rank died with SIGBUS right after saves on Alps).
+export MEGATRON_WANDB_CKPT_ARTIFACT=${MEGATRON_WANDB_CKPT_ARTIFACT:-0}
 if [ "$PERF" = 1 ]; then
     export MD_BATCHED_STEP=1 MEGATRON_FUSED_LINEAR_CE=1 CUBLASLT_HEURISTICS_CACHE_CAPACITY=1048576
 fi

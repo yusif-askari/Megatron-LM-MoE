@@ -1,5 +1,6 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+import os
 from pathlib import Path
 from typing import Tuple
 
@@ -25,6 +26,11 @@ def on_save_checkpoint_success(checkpoint_path: str, tracker_filename: str, save
         save_dir (str): path of the root save folder for all checkpoints
         iteration (int): iteration of the checkpoint
     """
+
+    # MEGATRON_WANDB_CKPT_ARTIFACT=0 skips registering the checkpoint as a wandb artifact. On Alps the
+    # wandb-writer rank (the last rank) died with SIGBUS right after a successful save in three 1.5B runs.
+    if os.environ.get("MEGATRON_WANDB_CKPT_ARTIFACT", "1") == "0":
+        return
 
     wandb_writer = get_wandb_writer()
 
