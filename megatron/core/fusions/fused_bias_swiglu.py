@@ -9,6 +9,16 @@ import torch.nn.functional as F
 from megatron.core.jit import jit_fuser
 from megatron.core.utils import nvtx_decorator
 
+def _offer(out, ctx):
+    """MXFP4_ROW_CORR: offer this SwiGLU output to the emulated MXFP4 fc2 that consumes it, so that the
+    row correction of its gradient runs fused in this backward (megatron.core.mxfp4_emulation)."""
+    import sys
+
+    mx = sys.modules.get("megatron.core.mxfp4_emulation")
+    if mx is not None and mx._ROW_CORR:
+        mx.offer_act_output(out, ctx)
+
+
 ###### BIAS SWIGLU FUSION/ NO AUTOGRAD ################
 
 
@@ -166,7 +176,9 @@ class SwiGLUFunction(torch.autograd.Function):
         ctx.save_for_backward(input_for_backward)
         ctx.ori_input_dtype = input.dtype
         ctx.fp8_input_store = fp8_input_store
-        return swiglu(input)
+        out = swiglu(input)
+        _offer(out, ctx)
+        return out
 
     @staticmethod
     @nvtx_decorator()
@@ -184,6 +196,10 @@ class SwiGLUFunction(torch.autograd.Function):
         """
         input = ctx.saved_tensors[0]
         input = input.to(ctx.ori_input_dtype) if ctx.fp8_input_store else input
+        if getattr(ctx, "rowcorr_rule", None) is not None:   # MXFP4_ROW_CORR, fused (mxfp4_emulation)
+            from megatron.core import mxfp4_emulation
+
+            return mxfp4_emulation.swiglu_back_corr(grad_output, input, ctx.rowcorr_rule), None, None
         tmp = swiglu_back(grad_output, input)
         return tmp, None, None
 
@@ -196,12 +212,19 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
         ctx.save_for_backward(input_for_backward, weights)
         ctx.ori_input_dtype = input.dtype
         ctx.fp8_input_store = fp8_input_store
-        return weighted_swiglu(input, weights)
+        out = weighted_swiglu(input, weights)
+        _offer(out, ctx)
+        return out
 
     @staticmethod
     def backward(ctx, grad_output):
         input, weights = ctx.saved_tensors
         input = input.to(ctx.ori_input_dtype) if ctx.fp8_input_store else input
+        if getattr(ctx, "rowcorr_rule", None) is not None:   # MXFP4_ROW_CORR, fused (mxfp4_emulation)
+            from megatron.core import mxfp4_emulation
+
+            tmp, wgrad = mxfp4_emulation.wswiglu_back_corr(grad_output, input, weights, ctx.rowcorr_rule)
+            return tmp, wgrad, None
         tmp, wgrad = weighted_swiglu_back(grad_output, input, weights)
         return tmp, wgrad, None
 

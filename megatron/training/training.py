@@ -2043,6 +2043,12 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         for model_chunk in model:
             model_chunk.force_all_reduce = False
 
+        if getattr(args, 'mxfp4_emulate', None) is not None:
+            from megatron.core import mxfp4_emulation
+
+            # MXFP4_ROW_CORR: weight-row correction, once on the step's reduced gradient
+            mxfp4_emulation.apply_weight_row_corr()
+
         if args.optimizer == 'md_decoupling' and args.check_grad_norm:
             from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
             from functools import partial

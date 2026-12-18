@@ -443,6 +443,12 @@ class MoELayer(BaseMoELayer):
                 not self.shared_expert_overlap
             ), "Shared expert overlap not supported when MoE latent projections are used."
             hidden_states, _ = self.fc1_latent_proj(hidden_states)
+            import sys
+
+            mx = sys.modules.get("megatron.core.mxfp4_emulation")
+            if mx is not None and mx._ROW_CORR:
+                # MXFP4_ROW_CORR: routed fc1 dx correction, once per token on the summed gradient
+                hidden_states = mx.latent_corr_point(hidden_states)
         hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
             hidden_states, routing_map, probs
         )

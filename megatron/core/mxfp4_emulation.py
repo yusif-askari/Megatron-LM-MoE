@@ -30,6 +30,37 @@ Scopes (``--mxfp4-emulate``):
                 norm computed in fp32 first. Embedding, output layer and router stay bf16 (they
                 are not TE linears), as do norms, softmax and attention / KDA internals.
 
+Row correction (env MXFP4_ROW_CORR=1, off by default). The straight-through estimator treats each
+rounding error n = Q(v) - v as a constant. Along the direction of a whole row v of a GEMM operand (one
+token's activation, or one weight row) the backward then reports the slope v·g, while a block-scaled
+quantizer, which scales with its input, has the slope Q(v)·g = v·g + n·g. The missing n·g is positive
+on average and pushes every scale that can grow a quantized operand to grow (toy-models/
+mxfp4-norm-growth/MXFP4_GROWTH_AND_ROW_CORRECTION.md in the research repo). With the correction on
+    dx_t <- dx_t + x_t (n_t·dx_t) / ||x_t||²     per token row of the GEMM input, n = Q_K(x) - x
+    dW_j <- dW_j + W_j (m_j·dW_j) / ||W_j||²     per weight row, m = forward-quantized W - W
+Only the component of each row's gradient along that row changes. The wgrad GEMM keeps the bf16 x
+(the toy runs showed that building it from Q_K(x) changes nothing). Where the work happens:
+  - dx of an fc2 (input h = SwiGLU output): inside the SwiGLU backward (fused_bias_swiglu), which
+    already reads the fc1 output z (and the router probabilities p of a routed expert) and recomputes
+    h = p·SiLU(z_g)·z_u; Q_K(h), the two row sums and the axpy are added in the same compiled kernel,
+    so no extra memory pass. Handshake: the activation's forward offers its output
+    (offer_act_output); the fc2 that consumes that tensor switches its own dx correction off and
+    tells the activation to do it. Any other activation, or an unfused path (--log-glu-stats steps),
+    leaves the correction in the fc2 backward.
+  - dx of a routed fc1: the 8 copies of a token are the same latent vector x_t, so the sum over copies
+    of the corrected gradients is the corrected sum, dx_t + x_t (n_t·dx_t)/||x_t||² with dx_t the
+    summed gradient. It is applied once per token at the latent projection's output
+    (latent_corr_point, called by MoELayer.preprocess), 1/topk of the rows of the per-copy version.
+  - dx elsewhere: one compiled kernel per GEMM that reads x and dx, recomputes Q_K(x) in registers and
+    writes the corrected dx (Q_K(x) is never stored). It is skipped where it is exactly a no-op: an fc1 whose
+    input is the output of an RMSNorm / LayerNorm whose weight is frozen (NORM_FREEZE) and uniform.
+    That norm's backward removes the component along its output from the gradient, which is the only
+    component the correction changes (the dense MLP's fused norm and the pre-MLP norm in front of
+    the shared expert).
+  - dW: the correction is linear in dW and W is fixed within a step, so it is applied once per
+    optimizer step to the reduced gradient (apply_weight_row_corr, called by train_step after
+    forward_backward_func) instead of once per micro-batch, using the step's cached Q(W).
+
 Scale rules (``--mxfp4-scale-rule``):
     floor  OCP spec / tensorcast default: e = floor(log2 amax) - 2. The block max lands in
            [4, 8)·s and is clipped to 6·s whenever it is above 6·s (~42% of blocks).
@@ -126,14 +157,20 @@ _PASS_ONLY = os.environ.get("MXFP4_PASS_ONLY") or None
 assert _PASS_ONLY in (None, "fwd", "bwd"), f"MXFP4_PASS_ONLY={_PASS_ONLY!r}: use fwd or bwd"
 
 
+_ROW_CORR = os.environ.get("MXFP4_ROW_CORR", "0") == "1"
+if _ROW_CORR:
+    print("mxfp4_emulation: MXFP4_ROW_CORR=1, row correction of the STE gradient on", flush=True)
+
+
 def _pass_rule(rule: str, which: str) -> str:
     """The scale rule for the GEMMs of pass ``which`` ("fwd"/"bwd"): "none" if MXFP4_PASS_ONLY
     excludes that pass."""
     return rule if _PASS_ONLY in (None, which) else "none"
 
 
-def _compiled(fn):
-    """torch.compile'd version of fn (eager if inductor is unavailable)."""
+def _compiled(fn, exact_casts=False):
+    """torch.compile'd version of fn (eager if inductor is unavailable). ``exact_casts``: keep every
+    downcast-upcast round trip (inductor otherwise drops them and computes on the unrounded value)."""
     if fn not in _COMPILED:
         # One compiled graph per variant (rank, axis, rule, sr, ragged or not): a full model
         # needs a few dozen. Past dynamo's default limit of 8 the rest would silently run eager
@@ -147,7 +184,8 @@ def _compiled(fn):
             if hasattr(cfg, name):
                 setattr(cfg, name, max(getattr(cfg, name), floor))
         try:
-            _COMPILED[fn] = torch.compile(fn, dynamic=True)
+            opts = {"emulate_precision_casts": True} if exact_casts else None
+            _COMPILED[fn] = torch.compile(fn, dynamic=True, options=opts)
         except Exception:  # noqa: BLE001  (no inductor: fall back to eager)
             _COMPILED[fn] = fn
     return _COMPILED[fn]
@@ -187,6 +225,225 @@ def qdq_tile(x: torch.Tensor, rule: str) -> torch.Tensor:
         x = torch.nn.functional.pad(x, (0, pk, 0, pn))
     q = _compiled(_qdq_tile)(x.detach(), rule)
     return q[..., :n, :k] if (pn or pk) else q
+
+
+def _row_corr(v: torch.Tensor, qv: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """g + v (n·g)/||v||² over the last dim, n = qv - v, in fp32; returns g's dtype. A row with
+    v = 0 is unchanged (n = 0 there too)."""
+    vf, gf = v.float(), g.float()
+    coef = ((qv.float() - vf) * gf).sum(-1, keepdim=True) / (vf * vf).sum(-1, keepdim=True).clamp_min(1e-30)
+    return (gf + coef * vf).to(g.dtype)
+
+
+def row_corr(v: torch.Tensor, qv: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """Row correction of the gradient g of the GEMM operand v whose forward quantization is qv (see
+    the module docstring), as one compiled row-reduction + elementwise kernel."""
+    return _compiled(_row_corr)(v.detach(), qv.detach(), g)
+
+
+def _row_corr_q(v: torch.Tensor, g: torch.Tensor, rule: str) -> torch.Tensor:
+    """_row_corr with qv = Q_K(v) (round-to-nearest, as in the forward) computed inside the same
+    kernel: reads v and g, writes the corrected g."""
+    return _row_corr(v, _qdq_dim(v, rule, v.ndim - 1, False), g)
+
+
+_TRITON = None
+
+
+def _triton():
+    """The Triton kernels (mxfp4_rowcorr_triton), or None if Triton is missing or
+    MXFP4_ROW_CORR_TRITON=0 (then the torch.compile versions below run)."""
+    global _TRITON
+    if _TRITON is None:
+        _TRITON = False
+        if os.environ.get("MXFP4_ROW_CORR_TRITON", "1") == "1":
+            try:
+                from megatron.core import mxfp4_rowcorr_triton as tk
+
+                _TRITON = tk
+            except ImportError:
+                pass
+    return _TRITON or None
+
+
+def row_corr_act(x: torch.Tensor, dx: torch.Tensor, rule: str) -> torch.Tensor:
+    """Row correction of the input gradient dx of a GEMM whose forward used Q_K(x)."""
+    tk = _triton()
+    if tk is not None and x.shape[-1] % BLOCK == 0 and tk.supported(rule, x, dx):
+        return tk.row_corr(x.detach(), dx, rule)
+    if x.shape[-1] % BLOCK:
+        return row_corr(x, qdq(x, rule, dim=-1), dx)
+    return _compiled(_row_corr_q)(x.detach(), dx, rule)
+
+
+# ---- dx correction fused into the producer of a GEMM input (module docstring) ---------------------
+_ACT_RULE = None        # forward scale rule of the emulated GEMMs, set by apply_to_model
+_OFFERS = {}            # storage pointer -> (weakref of the activation output, activation ctx)
+_LATENT_POINT = False   # latent_corr_point was applied: routed fc1 GEMMs leave dx alone
+
+
+def fused_corr_rule():
+    """The scale rule for a fused dx correction, or None when MXFP4_ROW_CORR is off."""
+    if not _ROW_CORR or _ACT_RULE is None or _RULE_OVERRIDE is not None:
+        return None
+    rule = _pass_rule(_ACT_RULE, "fwd")
+    return None if rule == "none" else rule
+
+
+def offer_act_output(out, ctx):
+    """Activation forward: its output may be an fc2 input; ctx.rowcorr_rule is set by that fc2."""
+    ctx.rowcorr_rule = None
+    # no grad-mode test here: an autograd Function's forward always runs with grad off. The fc2 side
+    # (_claim_offer) runs in the caller's grad mode and declines under no_grad (e.g. a checkpoint's
+    # first pass), so its own correction then stays on.
+    if fused_corr_rule() is not None:
+        import weakref
+
+        _OFFERS[out.untyped_storage().data_ptr()] = (weakref.ref(out), ctx)
+
+
+def _claim_offer(x) -> bool:
+    """fc2 forward: True if x is a live offered activation output; that activation then corrects."""
+    if not _OFFERS:
+        return False
+    entry = _OFFERS.pop(x.untyped_storage().data_ptr(), None)
+    if entry is None or entry[0]() is None or not torch.is_grad_enabled():
+        return False
+    entry[1].rowcorr_rule = fused_corr_rule()
+    return True
+
+
+def _swiglu_back_corr(g, y, rule):
+    """SwiGLU backward with the row correction of g = dL/dh, h = SiLU(y_g)·y_u (the fc2 input,
+    rounded to y's dtype as in the forward). One kernel: reads g and y, writes dy."""
+    y1, y2 = torch.chunk(y.float(), 2, -1)
+    s = torch.sigmoid(y1)
+    h = (y1 * s * y2).to(y.dtype)
+    g = _row_corr(h, _qdq_dim(h, rule, h.ndim - 1, False), g).float()
+    return torch.cat((g * s * (1 + y1 * (1 - s)) * y2, g * y1 * s), -1).to(y.dtype)
+
+
+def _wswiglu_back_corr(g, y, w, rule):
+    """Weighted SwiGLU (h = p·SiLU(y_g)·y_u, p = router probability per row) backward with the row
+    correction of g = dL/dh. Returns (dy, dp) as megatron's weighted_swiglu_back."""
+    y1, y2 = torch.chunk(y.float(), 2, -1)
+    s = torch.sigmoid(y1)
+    a = y1 * s * y2
+    h = (a * w).to(y.dtype)          # bit-identical to megatron's (compiled) weighted_swiglu output
+    g = _row_corr(h, _qdq_dim(h, rule, h.ndim - 1, False), g).float()
+    gw = g * w.float()
+    dy = torch.cat((gw * s * (1 + y1 * (1 - s)) * y2, gw * y1 * s), -1).to(y.dtype)
+    dp = (a * g).sum(-1, keepdim=True).to(w.dtype)
+    return dy, dp
+
+
+def swiglu_back_corr(g, y, rule):
+    tk = _triton()
+    if tk is not None and g.shape[-1] % BLOCK == 0 and tk.supported(rule, g, y):
+        return tk.swiglu_back_corr(g, y, None, rule)[0]
+    # exact_casts: Q_K must see h rounded to bf16, as the forward's fc2 input was
+    return _compiled(_swiglu_back_corr, exact_casts=True)(g, y, rule)
+
+
+def wswiglu_back_corr(g, y, w, rule):
+    tk = _triton()
+    if tk is not None and g.shape[-1] % BLOCK == 0 and tk.supported(rule, g, y) and w.is_cuda:
+        return tk.swiglu_back_corr(g, y, w, rule)
+    return _compiled(_wswiglu_back_corr, exact_casts=True)(g, y, w, rule)
+
+
+class _LatentCorrPoint(torch.autograd.Function):
+    """Identity; backward applies the row correction to the gradient summed over a token's copies."""
+
+    @staticmethod
+    def forward(ctx, x, rule):
+        ctx.save_for_backward(x)
+        ctx.rule = rule
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        return row_corr_act(x, g.contiguous(), ctx.rule), None
+
+
+def latent_corr_point(x):
+    """MoELayer.preprocess, on the latent projection's output (the routed fc1 input before dispatch)."""
+    global _LATENT_POINT
+    rule = fused_corr_rule()
+    if rule is None or not torch.is_grad_enabled() or x.shape[-1] % BLOCK:
+        return x
+    _LATENT_POINT = True
+    return _LatentCorrPoint.apply(x, rule)
+
+
+_WFAST_REPORTED = False
+# Weights whose gradient gets the row correction once per step: id(first weight) ->
+# (weights, forward scale rule, recipe, grouped). Filled by the backward, used by apply_weight_row_corr.
+_WREG = {}
+
+
+@torch.no_grad()
+def apply_weight_row_corr():
+    """MXFP4_ROW_CORR: dW_j <- dW_j + W_j (m_j·dW_j)/||W_j||² on every registered weight's gradient
+    summed over the step's micro-batches (main_grad after the data-parallel reduction, or .grad
+    outside DDP). Exact: the correction is linear in dW and W does not change within the step."""
+    global _WFAST_REPORTED
+    tk = _triton()
+    n_fast = 0
+    for key, (ws, rule, recipe, grouped) in _WREG.items():
+        grads = [w.main_grad if getattr(w, "main_grad", None) is not None else w.grad for w in ws]
+        if any(g is None for g in grads):
+            continue
+        if tk is not None and ws[0].is_cuda:
+            # one in-place kernel: W and dW read where they lie (Megatron's buffers), Q(W) from the cache
+            if not grouped:
+                w = ws[0]
+                tk.weight_row_corr(w.detach(), False, _weight_fwd(id(w), lambda: w, rule, recipe),
+                                   grads[0], False)
+                n_fast += 1
+                continue
+            wv, gv = tk.batched_view([w.detach() for w in ws]), tk.batched_view(grads)
+            if gv is not None:
+                W = wv[0] if wv is not None else torch.stack(ws)
+                q = _weight_fwd(key, lambda: torch.stack(ws), rule, recipe)
+                tk.weight_row_corr(W, wv is not None and wv[1], q, gv[0], gv[1])
+                n_fast += 1
+                continue
+        if not grouped:
+            w, g = ws[0], grads[0]
+            g.copy_(row_corr(w, _weight_fwd(id(w), lambda: w, rule, recipe), g))
+            continue
+        W = torch.stack(ws)
+        gc = row_corr(W, _weight_fwd(key, lambda: W, rule, recipe), torch.stack(grads))
+        torch._foreach_copy_(grads, list(gc.unbind(0)))
+    if not _WFAST_REPORTED and _WREG:
+        _WFAST_REPORTED = True
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(f"mxfp4_emulation: weight row correction, {n_fast} of {len(_WREG)} weight groups by the "
+                  "in-place Triton kernel", flush=True)
+    _WREG.clear()
+
+
+# fc1 modules fed directly by a norm (apply_to_model): id(module) -> that norm's weight. If the
+# weight is frozen and uniform the dx correction is a no-op there (module docstring) and is skipped.
+_FEEDING_NORM = {}
+_NORM_SKIP = {}
+
+
+def _dx_corr_needed(module) -> bool:
+    p = _FEEDING_NORM.get(id(module))
+    if p is None:
+        return True
+    skip = _NORM_SKIP.get(id(p))
+    if skip is None:
+        from megatron.core import norm_freeze
+
+        if norm_freeze.ENABLED and not norm_freeze._FROZEN:
+            return True             # before norm_freeze.setup (e.g. an evaluation first): decide later
+        skip = any(fp is p for fp, *_ in norm_freeze._FROZEN) and bool((p == p.reshape(-1)[0]).all())
+        _NORM_SKIP[id(p)] = skip
+    return not skip
 
 
 # ---- random Hadamard rotation along tokens (ALTO's wgrad transform) -------------------------
@@ -247,6 +504,8 @@ def new_step():
     _WCACHE.clear()
     _H.clear()
     _ACC.clear()
+    _WREG.clear()
+    _OFFERS.clear()
     _CACHE_ON = True
 
 
@@ -398,10 +657,11 @@ class _MXFP4GroupedLinear(torch.autograd.Function):
     """y[e] = Q(x[e]) · Q(W_e)ᵀ for the token segments of each local expert (no bias)."""
 
     @staticmethod
-    def forward(ctx, x, m_splits, rule, recipe, label, *weights):
+    def forward(ctx, x, m_splits, rule, recipe, label, corr_x, *weights):
         n_tok = sum(m_splits)
         assert x.shape[0] == n_tok, (x.shape, n_tok)
         ctx.m_splits, ctx.rule, ctx.recipe, ctx.label = list(m_splits), rule, recipe, label
+        ctx.corr_x = corr_x
         ctx.save_for_backward(x, *weights)
         rule = _pass_rule(rule, "fwd")
         xq = qdq(x, rule, dim=-1)                                           # [T, K] along K
@@ -417,6 +677,8 @@ class _MXFP4GroupedLinear(torch.autograd.Function):
         x, *weights = ctx.saved_tensors
         rule, recipe, m_splits = _pass_rule(ctx.rule, "bwd"), ctx.recipe, ctx.m_splits
         label = ctx.label
+        frule = _pass_rule(ctx.rule, "fwd")
+        corr = _ROW_CORR and frule != "none" and _RULE_OVERRIDE is None
         dy = dy.contiguous()
         offs = _offsets(m_splits, x.device)
         dx = None
@@ -426,6 +688,8 @@ class _MXFP4GroupedLinear(torch.autograd.Function):
             dx = torch._grouped_mm(dyq, wq, offs=offs)                       # [T, K]
             _record(label, "dgrad",
                     lambda: torch._grouped_mm(dy, torch.stack(weights), offs=offs), dx)
+            if corr and ctx.corr_x:
+                dx = row_corr_act(x, dx, frule)
         # wgrad: contraction over each expert's tokens -> pad every segment to a multiple of 32
         padded = [int(math.ceil(m / BLOCK) * BLOCK) for m in m_splits]
         if sum(padded) != sum(m_splits):
@@ -436,23 +700,30 @@ class _MXFP4GroupedLinear(torch.autograd.Function):
             rows = torch.arange(n_tok, device=x.device) + torch.repeat_interleave(
                 _to_device(shift, x.device, torch.int64),
                 _to_device(m_splits, x.device, torch.int64), output_size=n_tok)
-            xp = x.new_zeros(sum(padded), x.shape[1]).index_copy_(0, rows, x)
-            dyp = dy.new_zeros(sum(padded), dy.shape[1]).index_copy_(0, rows, dy)
+
+            def pad(t):
+                return t.new_zeros(sum(padded), t.shape[1]).index_copy_(0, rows, t)
         else:
-            xp, dyp = x, dy
+            def pad(t):
+                return t
+        stats = label is not None and _stats() is not None
+        dyp = pad(dy)
+        xp = pad(x)
         xq_t, dyq_t = _wgrad_operands(xp, dyp, rule, recipe)                 # along tokens
         poffs = _offsets(padded, x.device)
         # bf16 output: _grouped_mm cannot emit fp32 from bf16 inputs on sm90. The extra bf16
         # rounding of dW (~2^-9 relative) is negligible next to the MXFP4 operand error (~15%).
         dw = torch._grouped_mm(dyq_t.t(), xq_t, offs=poffs)                  # [E, N, K]
-        if label is not None and _stats() is not None:
+        if stats:
             # exact: (H·dy)ᵀ(H·x) = dyᵀx, so the reference uses the unrotated, unquantized operands
             ref = torch._grouped_mm(dyp.t(), xp, offs=poffs)
             _record(label, "wgrad", lambda: ref, dw)
             _accumulate_step(label, ref, dw)
             del ref
+        if corr:
+            _WREG.setdefault(id(weights[0]), (tuple(weights), frule, recipe, True))
         grads = [_accumulate_wgrad(w, dw[e]) for e, w in enumerate(weights)]
-        return (dx, None, None, None, None, *grads)
+        return (dx, None, None, None, None, None, *grads)
 
 
 _DUMMY = {}
@@ -468,25 +739,32 @@ def _dummy_grad(w):
 
 
 def grouped_linear(x: torch.Tensor, m_splits, weights, rule: str, recipe: str = "plain",
-                   label=None):
+                   label=None, corr_x: bool = True):
     """Emulated-MXFP4 grouped GEMM over the local experts' token segments. ``label`` =
     (site, layer, fc1/fc2) enables the GEMM error statistics on logging steps."""
-    return _MXFP4GroupedLinear.apply(x, list(m_splits), rule, recipe, label, *weights)
+    return _MXFP4GroupedLinear.apply(x, list(m_splits), rule, recipe, label, corr_x, *weights)
 
 
 def te_grouped_linear_forward(module, x: torch.Tensor, m_splits, rule: str, recipe: str = "plain"):
     """Drop-in for ``TEGroupedLinear(x, m_splits)`` (no bias, TP = 1): returns (output, None)."""
     assert getattr(module, "use_bias", False) is False, "MXFP4 emulation supports bias-free experts"
     weights = [getattr(module, f"weight{i}") for i in range(module.num_gemms)]
-    return grouped_linear(x, m_splits, weights, rule, recipe, _LABELS.get(id(module))), None
+    label = _LABELS.get(id(module))
+    corr_x = True
+    if _ROW_CORR and label is not None:
+        if label[2] == "fc2":
+            corr_x = not _claim_offer(x)
+        elif label[0] == "routed" and _LATENT_POINT:
+            corr_x = False                  # corrected per token at the latent projection output
+    return grouped_linear(x, m_splits, weights, rule, recipe, label, corr_x), None
 
 
 class _MXFP4Linear(torch.autograd.Function):
     """y = Q(x) · Q(W)ᵀ for x [T, K], W [N, K] (no bias)."""
 
     @staticmethod
-    def forward(ctx, x, w, rule, recipe, label):
-        ctx.rule, ctx.recipe, ctx.label = rule, recipe, label
+    def forward(ctx, x, w, rule, recipe, label, corr_x=True):
+        ctx.rule, ctx.recipe, ctx.label, ctx.corr_x = rule, recipe, label, corr_x
         ctx.save_for_backward(x, w)
         rule = _pass_rule(rule, "fwd")
         wq = _weight_fwd(id(w), lambda: w, rule, recipe)
@@ -498,23 +776,31 @@ class _MXFP4Linear(torch.autograd.Function):
     def backward(ctx, dy):
         x, w = ctx.saved_tensors
         rule, recipe, label = _pass_rule(ctx.rule, "bwd"), ctx.recipe, ctx.label
+        frule = _pass_rule(ctx.rule, "fwd")
+        corr = _ROW_CORR and frule != "none" and _RULE_OVERRIDE is None
         dy = dy.contiguous()
         dx = None
         if ctx.needs_input_grad[0]:
             wq = _weight_dgrad(id(w), lambda: w, rule, recipe, 0)
             dx = qdq(dy, rule, dim=-1, sr=recipe == "alto") @ wq
             _record(label, "dgrad", lambda: dy @ w, dx)
+            if corr and ctx.corr_x:
+                dx = row_corr_act(x, dx, frule)
         rows = int(math.ceil(x.shape[0] / BLOCK) * BLOCK)
         xq_t, dyq_t = _wgrad_operands(_pad_rows(x, rows), _pad_rows(dy, rows), rule, recipe)
         dw = dyq_t.t() @ xq_t                                                 # along tokens
         _record(label, "wgrad", lambda: dy.t() @ x, dw)
-        return dx, _accumulate_wgrad(w, dw), None, None, None
+        if corr:
+            _WREG.setdefault(id(w), ((w,), frule, recipe, False))
+        return dx, _accumulate_wgrad(w, dw), None, None, None, None
 
 
-def linear(x: torch.Tensor, w: torch.Tensor, rule: str, recipe: str = "plain", label=None) -> torch.Tensor:
-    """Emulated-MXFP4 x · Wᵀ over the last dim of x (any leading shape)."""
+def linear(x: torch.Tensor, w: torch.Tensor, rule: str, recipe: str = "plain", label=None,
+           corr_x: bool = True) -> torch.Tensor:
+    """Emulated-MXFP4 x · Wᵀ over the last dim of x (any leading shape). ``corr_x`` = False skips the
+    row correction of dx (MXFP4_ROW_CORR) where it is a no-op."""
     lead = x.shape[:-1]
-    y = _MXFP4Linear.apply(x.reshape(-1, x.shape[-1]), w, rule, recipe, label)
+    y = _MXFP4Linear.apply(x.reshape(-1, x.shape[-1]), w, rule, recipe, label, corr_x)
     return y.reshape(*lead, w.shape[0])
 
 
@@ -536,7 +822,11 @@ def _fused_norm(module, x):
 def _te_linear_forward(module, x, rule, recipe, fused_norm):
     if fused_norm:
         x = _fused_norm(module, x)
-    return linear(x, module.weight, rule, recipe, _LABELS.get(id(module))), None
+    corr_x = True
+    if _ROW_CORR:
+        label = _LABELS.get(id(module))
+        corr_x = _dx_corr_needed(module) and not (label is not None and label[2] == "fc2" and _claim_offer(x))
+    return linear(x, module.weight, rule, recipe, _LABELS.get(id(module)), corr_x), None
 
 
 def apply_to_model(model, rule: str, recipe: str = "plain", skip=()) -> list:
@@ -550,6 +840,8 @@ def apply_to_model(model, rule: str, recipe: str = "plain", skip=()) -> list:
         TELinear,
     )
 
+    global _ACT_RULE
+    _ACT_RULE = rule
     patched, matched = [], set()
     decoder = getattr(model, "decoder", None)
     if decoder is None:
@@ -572,6 +864,13 @@ def apply_to_model(model, rule: str, recipe: str = "plain", skip=()) -> list:
         mod.forward = types.MethodType(
             lambda self, x, _f=fused: _te_linear_forward(self, x, rule, recipe, _f), mod)
         patched.append(name)
+        # the norm feeding an fc1 directly: the fused one, or the pre-MLP norm before a shared expert
+        if fused and name.endswith("linear_fc1"):
+            _FEEDING_NORM[id(mod)] = mod.layer_norm_weight
+        elif name.endswith("shared_experts.linear_fc1"):
+            norm = decoder.get_submodule(name[:name.index("mlp.")] + "pre_mlp_layernorm")
+            if getattr(norm, "weight", None) is not None:
+                _FEEDING_NORM[id(mod)] = norm.weight
     unmatched = [k for k in skip if k not in matched]
     if unmatched:
         raise ValueError(f"--mxfp4-skip: no TE linear in the decoder matches {unmatched}")
