@@ -163,6 +163,11 @@ assert _PASS_ONLY in (None, "fwd", "bwd"), f"MXFP4_PASS_ONLY={_PASS_ONLY!r}: use
 
 _ROW_CORR = os.environ.get("MXFP4_ROW_CORR", "0") == "1"
 
+# Post-training quantization of weights only: MXFP4_FWD_X=0 keeps the input x of every forward GEMM in bf16, so
+# the forward computes x · Q(W)ᵀ. Default 1, x quantized as well (the training forward).
+_FWD_X = os.environ.get("MXFP4_FWD_X", "1") == "1"
+assert os.environ.get("MXFP4_FWD_X", "1") in ("0", "1"), "MXFP4_FWD_X: use 0 or 1"
+
 # Decoder layers (1-based) whose MLP linears stay in bf16, see the module docstring.
 BF16_LAYERS = frozenset(int(k) for k in os.environ.get("MXFP4_BF16_LAYERS", "").split(",") if k.strip())
 _BF16_MODULES = set()    # id(module) of those linears, filled by apply_to_model
@@ -677,7 +682,7 @@ class _MXFP4GroupedLinear(torch.autograd.Function):
         ctx.corr_x = corr_x
         ctx.save_for_backward(x, *weights)
         rule = _pass_rule(rule, "fwd")
-        xq = qdq(x, rule, dim=-1)                                           # [T, K] along K
+        xq = qdq(x, rule if _FWD_X else "none", dim=-1)                     # [T, K] along K
         wq = _weight_fwd(id(weights[0]), lambda: torch.stack(weights), rule, recipe)  # [E, N, K]
         offs = _offsets(ctx.m_splits, x.device)
         y = torch._grouped_mm(xq, wq.transpose(1, 2), offs=offs)             # [T, N]
@@ -781,7 +786,7 @@ class _MXFP4Linear(torch.autograd.Function):
         ctx.save_for_backward(x, w)
         rule = _pass_rule(rule, "fwd")
         wq = _weight_fwd(id(w), lambda: w, rule, recipe)
-        y = qdq(x, rule, dim=-1) @ wq.t()
+        y = qdq(x, rule if _FWD_X else "none", dim=-1) @ wq.t()
         _record(label, "fprop", lambda: x @ w.t(), y)
         return y
 
