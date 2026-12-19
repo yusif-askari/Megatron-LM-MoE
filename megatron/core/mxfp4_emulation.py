@@ -42,8 +42,12 @@ on average and pushes every scale that can grow a quantized operand to grow (toy
 mxfp4-norm-growth/MXFP4_GROWTH_AND_ROW_CORRECTION.md in the research repo). With the correction on
     dx_t <- dx_t + x_t (n_t·dx_t) / ||x_t||²     per token row of the GEMM input, n = Q_K(x) - x
     dW_j <- dW_j + W_j (m_j·dW_j) / ||W_j||²     per weight row, m = forward-quantized W - W
-Only the component of each row's gradient along that row changes. The wgrad GEMM keeps the bf16 x
-(the toy runs showed that building it from Q_K(x) changes nothing). Where the work happens:
+Only the component of each row's gradient along that row changes. By default the wgrad GEMM keeps the
+bf16 x, and then the m form gives weight row j the slope sum_t dY_tj (x~_t·Q(W)_j), x~ the wgrad's token-axis
+rounding of x, instead of the true sum_t dY_tj (Q_K(x_t)·Q(W)_j) = sum_t dY_tj Y_tj. With
+MXFP4_ROW_CORR_WGRAD_QX=1 the wgrad of every corrected weight takes Q_K(x), the operand the forward
+multiplied, in place of x (the Hadamard rotation and token-axis rounding then act on Q_K(x)), so the slope
+is right up to that second rounding. Where the work happens:
   - dx of an fc2 (input h = SwiGLU output): inside the SwiGLU backward (fused_bias_swiglu), which
     already reads the fc1 output z (and the router probabilities p of a routed expert) and recomputes
     h = p·SiLU(z_g)·z_u; Q_K(h), the two row sums and the axpy are added in the same compiled kernel,
@@ -178,6 +182,15 @@ def is_bf16_module(module) -> bool:
     return id(module) in _BF16_MODULES
 if _ROW_CORR:
     print("mxfp4_emulation: MXFP4_ROW_CORR=1, row correction of the STE gradient on", flush=True)
+# MXFP4_ROW_CORR_WGRAD_QX=1: the wgrad of every weight that gets the row correction uses Q_K(x) (module docstring).
+assert os.environ.get("MXFP4_ROW_CORR_WGRAD_QX", "0") in ("0", "1"), "MXFP4_ROW_CORR_WGRAD_QX: use 0 or 1"
+_WGRAD_QX = os.environ.get("MXFP4_ROW_CORR_WGRAD_QX", "0") == "1"
+if _WGRAD_QX and _ROW_CORR:
+    print("mxfp4_emulation: MXFP4_ROW_CORR_WGRAD_QX=1, wgrad of the corrected weights from Q_K(x)", flush=True)
+# debug, MXFP4_ROW_CORR_WGRAD_QX_CHECK=1: the forward keeps its Q_K(x) and the backward checks that the Q_K(x) it
+# recomputes for the wgrad is bit-identical (counts per MLP site in _QX_CHECK, printed by apply_weight_row_corr).
+_QX_CHECK_ON = os.environ.get("MXFP4_ROW_CORR_WGRAD_QX_CHECK", "0") == "1"
+_QX_CHECK = {}           # (site, fc1/fc2) -> [GEMMs checked, bit-identical]
 
 
 def _pass_rule(rule: str, which: str) -> str:
@@ -435,6 +448,10 @@ def apply_weight_row_corr():
         W = torch.stack(ws)
         gc = row_corr(W, _weight_fwd(key, lambda: W, rule, recipe), torch.stack(grads))
         torch._foreach_copy_(grads, list(gc.unbind(0)))
+    if _QX_CHECK and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
+        print("mxfp4_emulation: wgrad Q_K(x) check, bit-identical to the forward's / checked: " + ", ".join(
+            f"{s} {f} {c[1]}/{c[0]}" for (s, f), c in sorted(_QX_CHECK.items())), flush=True)
+    _QX_CHECK.clear()
     if not _WFAST_REPORTED and _WREG:
         _WFAST_REPORTED = True
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -580,6 +597,22 @@ def _wgrad_operands(xp, dyp, rule, recipe):
     return qdq(xp, rule, dim=0), qdq(dyp, rule, dim=0, sr=recipe == "alto")
 
 
+def _wgrad_x(ctx, x, frule, corr):
+    """Activation operand of the wgrad GEMM before padding and rotation: Q_K(x) as in the forward when
+    MXFP4_ROW_CORR_WGRAD_QX is on and this weight gets the row correction, else x."""
+    if not (corr and _WGRAD_QX):
+        return x
+    qx = qdq(x, frule if _FWD_X else "none", dim=-1)
+    xq_fwd = getattr(ctx, "xq_fwd", None)
+    if xq_fwd is not None:
+        label = ctx.label
+        cnt = _QX_CHECK.setdefault((label[0], label[2]) if label is not None else ("other", "-"), [0, 0])
+        cnt[0] += 1
+        cnt[1] += int(torch.equal(qx, xq_fwd))
+        ctx.xq_fwd = None
+    return qx
+
+
 def _accumulate_wgrad(w, dw):
     """Weight gradient into Megatron's fp32 main_grad (DDP's grad_added_to_main_grad contract,
     as TE does) or, outside DDP, as a normal grad."""
@@ -683,6 +716,8 @@ class _MXFP4GroupedLinear(torch.autograd.Function):
         ctx.save_for_backward(x, *weights)
         rule = _pass_rule(rule, "fwd")
         xq = qdq(x, rule if _FWD_X else "none", dim=-1)                     # [T, K] along K
+        if _QX_CHECK_ON:
+            ctx.xq_fwd = xq
         wq = _weight_fwd(id(weights[0]), lambda: torch.stack(weights), rule, recipe)  # [E, N, K]
         offs = _offsets(ctx.m_splits, x.device)
         y = torch._grouped_mm(xq, wq.transpose(1, 2), offs=offs)             # [T, N]
@@ -727,7 +762,8 @@ class _MXFP4GroupedLinear(torch.autograd.Function):
         stats = label is not None and _stats() is not None
         dyp = pad(dy)
         xp = pad(x)
-        xq_t, dyq_t = _wgrad_operands(xp, dyp, rule, recipe)                 # along tokens
+        xw = _wgrad_x(ctx, x, frule, corr)
+        xq_t, dyq_t = _wgrad_operands(xp if xw is x else pad(xw), dyp, rule, recipe)   # along tokens
         poffs = _offsets(padded, x.device)
         # bf16 output: _grouped_mm cannot emit fp32 from bf16 inputs on sm90. The extra bf16
         # rounding of dW (~2^-9 relative) is negligible next to the MXFP4 operand error (~15%).
@@ -786,7 +822,10 @@ class _MXFP4Linear(torch.autograd.Function):
         ctx.save_for_backward(x, w)
         rule = _pass_rule(rule, "fwd")
         wq = _weight_fwd(id(w), lambda: w, rule, recipe)
-        y = qdq(x, rule if _FWD_X else "none", dim=-1) @ wq.t()
+        xq = qdq(x, rule if _FWD_X else "none", dim=-1)
+        if _QX_CHECK_ON:
+            ctx.xq_fwd = xq
+        y = xq @ wq.t()
         _record(label, "fprop", lambda: x @ w.t(), y)
         return y
 
@@ -805,7 +844,8 @@ class _MXFP4Linear(torch.autograd.Function):
             if corr and ctx.corr_x:
                 dx = row_corr_act(x, dx, frule)
         rows = int(math.ceil(x.shape[0] / BLOCK) * BLOCK)
-        xq_t, dyq_t = _wgrad_operands(_pad_rows(x, rows), _pad_rows(dy, rows), rule, recipe)
+        xw = _wgrad_x(ctx, x, frule, corr)
+        xq_t, dyq_t = _wgrad_operands(_pad_rows(xw, rows), _pad_rows(dy, rows), rule, recipe)
         dw = dyq_t.t() @ xq_t                                                 # along tokens
         _record(label, "wgrad", lambda: dy.t() @ x, dw)
         if corr:
