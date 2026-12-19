@@ -670,6 +670,8 @@ class TEGroupedMLP(MegatronModule):
         if self.config.mxfp4_emulate is not None:
             from megatron.core import mxfp4_emulation
 
+            if mxfp4_emulation.is_bf16_module(linear):     # MXFP4_BF16_LAYERS
+                return apply_module(linear)(x, tokens_per_expert)
             return mxfp4_emulation.te_grouped_linear_forward(
                 linear, x, tokens_per_expert, self.config.mxfp4_scale_rule,
                 self.config.mxfp4_recipe,

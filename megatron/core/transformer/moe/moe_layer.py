@@ -446,7 +446,7 @@ class MoELayer(BaseMoELayer):
             import sys
 
             mx = sys.modules.get("megatron.core.mxfp4_emulation")
-            if mx is not None and mx._ROW_CORR:
+            if mx is not None and mx._ROW_CORR and self.layer_number not in mx.BF16_LAYERS:
                 # MXFP4_ROW_CORR: routed fc1 dx correction, once per token on the summed gradient
                 hidden_states = mx.latent_corr_point(hidden_states)
         hidden_states, probs = self.token_dispatcher.dispatch_preprocess(

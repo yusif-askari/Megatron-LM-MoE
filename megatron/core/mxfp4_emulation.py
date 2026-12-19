@@ -30,6 +30,10 @@ Scopes (``--mxfp4-emulate``):
                 norm computed in fp32 first. Embedding, output layer and router stay bf16 (they
                 are not TE linears), as do norms, softmax and attention / KDA internals.
 
+Layers kept in bf16 (env MXFP4_BF16_LAYERS, e.g. "10" or "1,10", 1-based, empty by default, needs
+all_linear). The MLP linears of these decoder layers (routed experts, shared expert, dense MLP) run
+their own bf16 GEMMs, forward and backward, and get no row correction.
+
 Row correction (env MXFP4_ROW_CORR=1, off by default). The straight-through estimator treats each
 rounding error n = Q(v) - v as a constant. Along the direction of a whole row v of a GEMM operand (one
 token's activation, or one weight row) the backward then reports the slope v·g, while a block-scaled
@@ -158,6 +162,15 @@ assert _PASS_ONLY in (None, "fwd", "bwd"), f"MXFP4_PASS_ONLY={_PASS_ONLY!r}: use
 
 
 _ROW_CORR = os.environ.get("MXFP4_ROW_CORR", "0") == "1"
+
+# Decoder layers (1-based) whose MLP linears stay in bf16, see the module docstring.
+BF16_LAYERS = frozenset(int(k) for k in os.environ.get("MXFP4_BF16_LAYERS", "").split(",") if k.strip())
+_BF16_MODULES = set()    # id(module) of those linears, filled by apply_to_model
+
+
+def is_bf16_module(module) -> bool:
+    """True for a routed-expert linear that apply_to_model left in bf16 (MXFP4_BF16_LAYERS)."""
+    return id(module) in _BF16_MODULES
 if _ROW_CORR:
     print("mxfp4_emulation: MXFP4_ROW_CORR=1, row correction of the STE gradient on", flush=True)
 
@@ -842,12 +855,16 @@ def apply_to_model(model, rule: str, recipe: str = "plain", skip=()) -> list:
 
     global _ACT_RULE
     _ACT_RULE = rule
-    patched, matched = [], set()
+    patched, matched, kept = [], set(), []
     decoder = getattr(model, "decoder", None)
     if decoder is None:
         raise ValueError("--mxfp4-emulate all_linear expects a model with a .decoder block")
     for name, mod in decoder.named_modules():
         label = _label_of(name)
+        if label is not None and label[1] in BF16_LAYERS:
+            _BF16_MODULES.add(id(mod))
+            kept.append((label[1], name))
+            continue
         if label is not None:       # MLP fc1 / fc2 (incl. the grouped experts): GEMM error stats
             _LABELS[id(mod)] = label
         fused = isinstance(mod, TELayerNormColumnParallelLinear)
@@ -874,4 +891,9 @@ def apply_to_model(model, rule: str, recipe: str = "plain", skip=()) -> list:
     unmatched = [k for k in skip if k not in matched]
     if unmatched:
         raise ValueError(f"--mxfp4-skip: no TE linear in the decoder matches {unmatched}")
+    missing = BF16_LAYERS - {layer for layer, _ in kept}
+    if missing:
+        raise ValueError(f"MXFP4_BF16_LAYERS: no MLP linears in decoder layers {sorted(missing)}")
+    if kept and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
+        print(f"mxfp4_emulation: kept in bf16 by MXFP4_BF16_LAYERS, {', '.join(n for _, n in kept)}", flush=True)
     return patched
