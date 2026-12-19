@@ -81,6 +81,41 @@ def test_matches_unfused_path(small_chunks, dtype, tol):
     assert dh[mask == 0].abs().max().item() == 0.0
 
 
+def test_same_as_native_fused_cross_entropy_incl_confident_tokens(small_chunks):
+    """Same loss and gradients as this branch's fused_vocab_parallel_cross_entropy in bf16, also for
+    tokens whose target logit leads the others by far more than ~16.6, where that function's loss and
+    target gradient are exactly 0 (S rounds to 1 in fp32)."""
+    from megatron.core import parallel_state
+    from megatron.core.fusions.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        hidden, weight, target, mask = _operands(torch.bfloat16)
+        # confident rows: hidden_i = 5 * weight[target_i] -> target logit ~ 80, others ~ N(0, 10^2)
+        k = 8
+        hidden[:k] = (5.0 * weight[target[:k]].float()).to(hidden.dtype)
+        mask[:k] = 1.0
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+
+        def native(a, b):
+            logits = torch.matmul(a, b.t()).unsqueeze(1)  # [N, 1, V] = [s, b, V]
+            return fused_vocab_parallel_cross_entropy(logits, target.unsqueeze(1), tp_group).view(-1)
+
+        loss_ref, dh_ref, w_ref = _loss_and_grads(native, hidden, weight, mask)
+        loss, dh, w = _loss_and_grads(lambda a, b: _fused(a, b, target, mask), hidden, weight, mask)
+
+        zero = loss_ref[:k] == 0
+        assert zero.any(), "no row reached the regime where the loss rounds to 0"
+        # upstream main's softplus(log S_o - (l_t - m)) would give ~exp(-40) here, not 0
+        assert (loss[:k][zero] == 0).all()
+        torch.testing.assert_close(loss, loss_ref, rtol=1e-4, atol=1e-4)
+        assert _rel(dh, dh_ref) < 2e-2
+        assert _rel(w.grad, w_ref.grad) < 2e-2
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("zero_out_wgrad", [False, True])
 def test_weight_gradient_goes_into_main_grad(small_chunks, zero_out_wgrad):
     """With main_grad present (DistributedDataParallel) the gradient is added there in fp32."""
@@ -194,8 +229,12 @@ class TestGPTModelUsesTheFusedPath:
 
         torch.testing.assert_close(loss, loss_ref, rtol=1e-4, atol=1e-4)
         assert grads.keys() == grads_ref.keys()
+        # On this branch the unfused native cross entropy rounds the logits gradient to bf16 even
+        # for fp32 logits (fused_cross_entropy.calculate_gradients), so the fp32 reference carries
+        # bf16 rounding (measured 1.5e-3 .. 2.3e-3 relative, against 1.7e-7 for the fused path vs
+        # float64, job 4110344): the bound is bf16's unit roundoff 2^-8.
         for name, grad_ref in grads_ref.items():
-            assert _rel(grads[name], grad_ref) < 1e-3, name
+            assert _rel(grads[name], grad_ref) < 2**-8, name
 
     def test_not_used_in_eval_mode(self, monkeypatch):
         calls = []
