@@ -2115,7 +2115,10 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     if nonfinite_debug.GRAD_DUMP:
         nonfinite_debug.dump_grads(model)  # debug: write gradient stats and stop
     timers('optimizer', log_level=1).start(barrier=args.barrier_with_L1_time)
-    if args.optimizer == 'md_decoupling' and args.check_grad_norm and isinstance(optimizer, LayerWiseDistributedOptimizer):
+    if os.environ.get("EVAL_NO_UPDATE") == "1":
+        # loss measurement from a checkpoint: forward and backward as in training, weights never change
+        update_successful, grad_norm, num_zeros_in_grad = True, None, None
+    elif args.optimizer == 'md_decoupling' and args.check_grad_norm and isinstance(optimizer, LayerWiseDistributedOptimizer):
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step_after_grad_norm(grad_norm)
     else:
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()

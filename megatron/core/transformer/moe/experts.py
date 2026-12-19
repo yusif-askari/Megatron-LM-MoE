@@ -2038,6 +2038,9 @@ import os as _os
 
 _GLU_INPUT_STATS = _os.environ.get("GLU_INPUT_STATS_FILE")
 _GLU_IN = {}
+# GLU_INPUT_HIST_FILE (analysis only, needs GLU_INPUT_STATS_FILE): per layer, how often each of the 65536 bf16 codes
+# occurs in the gate input z2 -> <file>.rank<r>.npz, key = layer index, int64 [65536]. Exact, so percentiles are too.
+_GLU_INPUT_HIST = _os.environ.get("GLU_INPUT_HIST_FILE")
 
 
 def _record_glu_input(module, y):
@@ -2045,6 +2048,10 @@ def _record_glu_input(module, y):
         idx = _GLU_IN.setdefault(id(module), {"idx": len(_GLU_IN), "acc": None})
         g, v = torch.chunk(y, 2, dim=-1)
         gf, vf = g.float(), v.float()
+        if _GLU_INPUT_HIST:
+            code = g.to(torch.bfloat16).contiguous().view(torch.int16).flatten().int() & 0xFFFF
+            cnt = torch.bincount(code, minlength=65536)
+            idx["hist"] = cnt if idx.get("hist") is None else idx["hist"] + cnt
         cur = torch.stack([gf.pow(2).sum(), torch.tensor(float(g.numel()), device=y.device), gf.abs().max(),
                            vf.pow(2).sum(), vf.abs().max()]).double()
         if idx["acc"] is None:
@@ -2063,6 +2070,11 @@ def _write_glu_input_stats():
            for d in _GLU_IN.values() if d["acc"] is not None}
     with open(f"{_GLU_INPUT_STATS}.rank{rank}.json", "w") as f:
         _json.dump(out, f)
+    if _GLU_INPUT_HIST:
+        import numpy as _np
+
+        _np.savez_compressed(f"{_GLU_INPUT_HIST}.rank{rank}.npz",
+                             **{str(d["idx"]): d["hist"].cpu().numpy() for d in _GLU_IN.values()})
 
 
 if _GLU_INPUT_STATS:
