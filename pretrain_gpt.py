@@ -380,6 +380,15 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     """
     args = get_args()
 
+    # ORDERED_SAMPLES_PREFIX=<dir>/<prefix>: global training sample i = record i of that indexed dataset (the
+    # training-order dump of the runs' samples, <dir>/ordered_samples.py). Unset = the normal blended GPTDataset.
+    if os.environ.get("ORDERED_SAMPLES_PREFIX"):
+        import sys as _sys
+        _sys.path.insert(0, os.path.dirname(os.environ["ORDERED_SAMPLES_PREFIX"]))
+        from ordered_samples import OrderedSamples
+        print_rank_0(f"> ORDERED_SAMPLES_PREFIX={os.environ['ORDERED_SAMPLES_PREFIX']}: samples in stored order")
+        return OrderedSamples(os.environ["ORDERED_SAMPLES_PREFIX"], train_val_test_num_samples[0]), None, None
+
     config = core_gpt_dataset_config_from_args(args)
 
 
