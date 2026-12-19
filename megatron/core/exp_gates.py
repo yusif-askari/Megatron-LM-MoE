@@ -667,6 +667,8 @@ class _PGLUFamilyGate(_PerExpertGate):
         if tokens_per_expert is None:
             raise ValueError(f"{type(self).__name__} with {self.num_local_experts} local experts "
                              "needs tokens_per_expert")
+        if torch.is_tensor(tokens_per_expert):
+            return tokens_per_expert.tolist()           # one call (the per-element int() loop costs ~1 us each)
         return [int(t) for t in tokens_per_expert]
 
     def weighted_glu(self, y, probs=None, tokens_per_expert=None):
@@ -892,6 +894,27 @@ class _WeightedPGLULR(torch.autograd.Function):
         return torch.cat([d_g, d_v], dim=-1), dprob, d_pl, d_pr, d_b, None
 
 
+# EXP_GATE_TRITON=1 runs exp_pglu_lr on the Triton kernels of exp_gates_triton.py (same math, a fixed number of
+# launches, no host synchronisation per call). Default 0, the torch.compile kernels above, as in the Alps 1.5B runs.
+GATE_TRITON = os.environ.get("EXP_GATE_TRITON", "0") == "1"
+_TRITON_MOD = None
+
+
+def _triton_gates():
+    global _TRITON_MOD
+    if _TRITON_MOD is None:
+        try:
+            from megatron.core import exp_gates_triton as m
+        except ImportError:                          # standalone (file loaded by path)
+            import importlib.util
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exp_gates_triton.py")
+            spec = importlib.util.spec_from_file_location("exp_gates_triton", path)
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+        _TRITON_MOD = m
+    return _TRITON_MOD
+
+
 class ExpPGLULR(_PGLUFamilyGate):
     """PGLU with separate learnable tail exponents left and right of the peak, pL = softplus(rho_L) for x < b and
     pR = softplus(rho_R) for x >= b, and a learnable shift b (per expert); the slope is continuous (1 at x = b).
@@ -909,7 +932,8 @@ class ExpPGLULR(_PGLUFamilyGate):
 
     def weighted_glu(self, y, probs=None, tokens_per_expert=None):
         counts = self._counts(y.shape[0], tokens_per_expert)
-        h = _WeightedPGLULR.apply(y, probs, self.raw_pl, self.raw_pr, self.b, counts)
+        fn = _triton_gates().WeightedPGLULR if GATE_TRITON and y.is_cuda else _WeightedPGLULR
+        h = fn.apply(y, probs, self.raw_pl, self.raw_pr, self.b, counts)
         if _DUMP_DIR and self.num_local_experts > 1:
             _DUMP_ORDER.setdefault(id(self), len(_DUMP_ORDER))
         return h
