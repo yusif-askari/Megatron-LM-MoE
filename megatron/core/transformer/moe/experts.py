@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -485,6 +486,11 @@ class TEGroupedMLP(MegatronModule):
             if self.config.exp_learnable_gate is not None:
                 # --exp-gate exp_pglu: h = bf16(gate(y_gate) * y_value * prob), one rounding
                 assert bias_parallel is None, "exp_learnable_gate: fc1 bias is not supported"
+                mx = sys.modules.get("megatron.core.mxfp4_alto")
+                if mx is not None:     # --log-glu-stats on an MLP left in bf16 (MXFP4_BF16_LAYERS)
+                    mx.record_unfused_glu_stats(
+                        "routed", intermediate_parallel, self.exp_gate, self, tokens_per_expert
+                    )
                 intermediate_parallel = self.exp_gate.weighted_glu(
                     intermediate_parallel, permuted_probs, tokens_per_expert
                 )
@@ -603,11 +609,14 @@ class TEGroupedMLP(MegatronModule):
         c = self.config
         if c.mxfp4_emulate is None or c.mxfp4_backend != 'alto':
             return False
-        from megatron.core import mxfp4_alto
+        from megatron.core import mxfp4_alto, mxfp4_emulation
+
+        if mxfp4_emulation.is_bf16_module(self):     # MXFP4_BF16_LAYERS: the bf16 path
+            return False
 
         pglu = c.exp_learnable_gate in mxfp4_alto.FUSED_GATES
         return (
-            mxfp4_alto.FUSED_SWIGLU
+            mxfp4_alto.FUSED_MLP
             and c.gated_linear_unit
             and self.activation_func == F.silu
             and (c.bias_activation_fusion or pglu)
@@ -630,6 +639,8 @@ class TEGroupedMLP(MegatronModule):
         if self.config.mxfp4_emulate is not None:
             from megatron.core import mxfp4_emulation
 
+            if mxfp4_emulation.is_bf16_module(linear):     # MXFP4_BF16_LAYERS
+                return apply_module(linear)(x, tokens_per_expert)
             return mxfp4_emulation.te_grouped_linear_forward(
                 linear, x, tokens_per_expert, self.config.mxfp4_scale_rule,
                 self.config.mxfp4_recipe,
@@ -725,7 +736,7 @@ class TEGroupedMLP(MegatronModule):
                 permuted_local_hidden_states, tokens_per_expert, permuted_probs,
                 [getattr(self.linear_fc1, f"weight{i}") for i in range(n1)],
                 [getattr(self.linear_fc2, f"weight{i}") for i in range(n2)],
-                gate=getattr(self, "exp_gate", None), perm=perm,
+                gate=getattr(self, "exp_gate", None), perm=perm, owner=self,
             )
             return output, None
         assert chunk_sort_args is None, "tokens not sorted by expert: only the fused MXFP4 MLP takes them"

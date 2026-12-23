@@ -1782,6 +1782,13 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
         ):
             self.config = config
 
+            # TE_GROUPED_WGRAD_TRITON=1: the weight gradient added into main_grad runs as one Triton
+            # launch over all experts instead of TE's per-expert GEMMs (megatron/core/te_grouped_wgrad.py)
+            from megatron.core import te_grouped_wgrad
+
+            if te_grouped_wgrad.ENABLED:
+                te_grouped_wgrad.install()
+
             # TE returns a zero length Tensor when bias=False and
             # return_bias=True, but we prefer None.  So in that case we
             # tell TE to not return the bias, and return None

@@ -1,6 +1,7 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
 import logging
+import weakref
 from contextlib import contextmanager
 from typing import Optional
 
@@ -19,6 +20,18 @@ from . import param_and_grad_buffer
 from .param_and_grad_buffer import _ParamAndGradBuffer, partition_buckets
 
 logger = logging.getLogger(__name__)
+
+
+_INSTANCES = weakref.WeakSet()
+
+
+def main_grads_ready_callback(param):
+    """register_main_grads_ready of the DistributedDataParallel instance that reduces param's gradient,
+    or None if no instance does."""
+    for ddp in list(_INSTANCES):
+        if param in ddp.param_to_bucket_group:
+            return ddp.register_main_grads_ready
+    return None
 
 
 class DistributedDataParallel(_BaseDataParallel):
@@ -359,6 +372,7 @@ class DistributedDataParallel(_BaseDataParallel):
                     grad_acc = param_tmp.grad_fn.next_functions[0][0]
                     grad_acc.register_hook(self._make_backward_post_hook(param))
                     self.grad_accs.append(grad_acc)
+        _INSTANCES.add(self)   # for main_grads_ready_callback
 
         # Note: overlap_param_gather covers both the distributed optimizer and the
         # layer-wise optimizer cases; the latter sets overlap_param_gather=True
@@ -463,6 +477,21 @@ class DistributedDataParallel(_BaseDataParallel):
                     )
 
         return hook
+
+    def register_main_grads_ready(self, params):
+        """Marks `params` as having their gradients in main_grad, for params whose backward adds the gradient
+        into main_grad itself and does not return it to autograd (the params are not inputs of the autograd
+        function, so no AccumulateGrad node and no backward post-hook runs for them; MXFP4_WGRAD_DIRECT in
+        megatron/core/mxfp4_alto.py). The caller runs on the stream that wrote main_grad, so the
+        communication stream, which waits on the current stream, starts the reduction after those writes.
+        Equivalent to the backward post-hook with param.grad None."""
+        if not self.ddp_config.overlap_grad_reduce or is_graph_capturing():
+            return
+        groups = self.param_to_bucket_group
+        if not groups[params[0]].is_last_microbatch:
+            return       # register_grad_ready only counts params on the last micro-batch
+        for param in params:
+            groups[param].register_grad_ready(param, self.force_all_reduce)
 
     @contextmanager
     def no_sync(self):

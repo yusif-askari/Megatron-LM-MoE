@@ -17,6 +17,11 @@ The gradient is computed in the forward: Megatron's loss_func reduces the per-to
 one scalar c per micro-batch. The backward computes c = Σ g / Σ mask (on the device, no sync) and returns
 c · dh, adding c · dW_buf into W.main_grad (gradient-accumulation fusion) or returning it as W's grad.
 FUSED_LINEAR_CE_CHECK=1 verifies g == mask · c in the backward (synchronises; for testing).
+FUSED_LINEAR_CE_LOG_SUM=1 (default 0) selects the arithmetic of Megatron before "Keep the cross entropy loss and
+target gradient of confident tokens" (646c99532), which the Alps 1.5B and 3B runs of the Megatron-LM-MoE fork used:
+      loss = log S - (l_t - m),   grad_j = e_j / S - [j = t]
+The two forms differ where l_t leads the other logits by more than about 16.6: there S rounds to 1 in fp32, and
+this form gives a loss and a target gradient of exactly 0, while the default form keeps both.
 
 Same arithmetic as Megatron's path up to reduction order (max / sums over the vocabulary in a different
 order) and the place where c is applied (after the bf16 GEMMs instead of before).
@@ -29,11 +34,12 @@ import triton.language as tl
 
 CHUNK = int(os.environ.get("FUSED_LINEAR_CE_CHUNK", "4096"))
 _CHECK = os.environ.get("FUSED_LINEAR_CE_CHECK", "0") == "1"
+_LOG_SUM = os.environ.get("FUSED_LINEAR_CE_LOG_SUM", "0") == "1"
 
 
 @triton.jit
 def _ce_rows_kernel(logits_ptr, target_ptr, mask_ptr, loss_ptr, stride_row, V,
-                    BLOCK_V: tl.constexpr):
+                    BLOCK_V: tl.constexpr, LOG_SUM: tl.constexpr = False):
     row = tl.program_id(0)
     base = logits_ptr + row.to(tl.int64) * stride_row
     t = tl.load(target_ptr + row).to(tl.int32)
@@ -57,8 +63,11 @@ def _ce_rows_kernel(logits_ptr, target_ptr, mask_ptr, loss_ptr, stride_row, V,
     S = tl.sum(s_all, axis=0)
     So = tl.sum(s_oth, axis=0)
     lt = tl.load(base + t).to(tl.float32)
-    z = tl.log(So) - (lt - m)
-    loss = tl.where(z > 20.0, z, tl.log(1.0 + tl.exp(z)))        # softplus (torch: threshold 20)
+    if LOG_SUM:
+        loss = tl.log(S) - (lt - m)                              # log(sum exp) - target logit
+    else:
+        z = tl.log(So) - (lt - m)
+        loss = tl.where(z > 20.0, z, tl.log(1.0 + tl.exp(z)))    # softplus (torch: threshold 20)
     tl.store(loss_ptr + row, loss)
     # pass 3: gradient (softmax, target entry -S_o/S) times the loss mask, in place as bf16
     inv = 1.0 / S
@@ -66,7 +75,11 @@ def _ce_rows_kernel(logits_ptr, target_ptr, mask_ptr, loss_ptr, stride_row, V,
     for v0 in range(0, V, BLOCK_V):
         idx = v0 + offs
         x = tl.load(base + idx, mask=idx < V, other=0.0).to(tl.float32)
-        gr = tl.where(idx == t, tgrad, tl.exp(x - m) * inv) * w
+        if LOG_SUM:
+            sm = tl.exp(x - m) / S
+            gr = tl.where(idx == t, sm - 1.0, sm) * w            # softmax, minus 1 at the target
+        else:
+            gr = tl.where(idx == t, tgrad, tl.exp(x - m) * inv) * w
         tl.store(base + idx, gr.to(logits_ptr.dtype.element_ty), mask=idx < V)
 
 
@@ -99,7 +112,7 @@ class _FusedLinearCrossEntropy(torch.autograd.Function):
             lc = buf[: e - s]
             torch.matmul(h[s:e], weight.t(), out=lc)
             _ce_rows_kernel[(e - s,)](lc, target[s:e], maskf[s:e], loss[s:e], lc.stride(0), V,
-                                      BLOCK_V=4096, num_warps=8)
+                                      BLOCK_V=4096, LOG_SUM=_LOG_SUM, num_warps=8)
             torch.matmul(lc, weight, out=dh[s:e])
             _wgrad_accum(h[s:e], lc, dw)
         ctx.save_for_backward(dh, dw, maskf)

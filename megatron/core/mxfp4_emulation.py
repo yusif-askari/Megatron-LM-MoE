@@ -44,10 +44,23 @@ Scale rules (``--mxfp4-scale-rule``):
 import itertools
 import math
 import os
+import re
 
 import torch
 
 BLOCK = 32
+# MXFP4_BF16_LAYERS (e.g. "10" or "1,10", commas or spaces, 1-based decoder layer numbers, empty by default, needs
+# all_linear; the switch of the Alps branch mxfp4/row-correction-emulated): the MLP linears of these layers (routed experts,
+# shared expert, dense MLP) run their own bf16 GEMMs, forward and backward, and get no row correction.
+BF16_LAYERS = frozenset(int(k) for k in re.split(r"[,\s]+", os.environ.get("MXFP4_BF16_LAYERS", "")) if k)
+_BF16_MODULES = set()    # id() of every module under layers.<i>.mlp of those layers, filled by apply_to_model
+
+
+def is_bf16_module(module) -> bool:
+    """True for a module of an MLP that apply_to_model left in bf16 (MXFP4_BF16_LAYERS)."""
+    return id(module) in _BF16_MODULES
+
+
 RULES = ("floor", "alto", "none")   # "none": no quantization, to check the plumbing
 _E8M0_MIN = -126            # ALTO clamps the biased scale to >= 1
 
@@ -277,6 +290,21 @@ def end_step():
         mxfp4_alto.end_step()
 
 
+def flush_step_stats(add):
+    """Called by glu_stats.reduce_and_log on every rank. In the Megatron-LM-MoE fork it adds the error sums of the
+    emulated MXFP4 GEMMs of this step; this code records none (the alto backend runs the GEMMs natively)."""
+
+
+def apply_weight_row_corr():
+    """MXFP4_ROW_CORR=1 on the alto backend: the weight-row correction of this step's reduced gradient
+    (mxfp4_alto.apply_weight_row_corr). Called by training.train_step after forward_backward_func."""
+    if BACKEND == "alto":
+        from megatron.core import mxfp4_alto
+
+        if mxfp4_alto.ROW_CORR:
+            mxfp4_alto.apply_weight_row_corr()
+
+
 def _cached(key, make):
     if not _CACHE_ON:
         return make()
@@ -479,11 +507,17 @@ def apply_to_model(model, rule: str, recipe: str = "plain", skip=()) -> list:
         TELinear,
     )
 
-    patched, matched = [], set()
+    patched, matched, kept = [], set(), []
     decoder = getattr(model, "decoder", None)
     if decoder is None:
         raise ValueError("--mxfp4-emulate all_linear expects a model with a .decoder block")
     for name, mod in decoder.named_modules():
+        layer = re.match(r"layers\.(\d+)\.mlp(\.|$)", name)
+        if layer is not None and int(layer.group(1)) + 1 in BF16_LAYERS:     # MXFP4_BF16_LAYERS
+            _BF16_MODULES.add(id(mod))
+            kept.append((int(layer.group(1)) + 1, name))
+            matched.update(k for k in skip if k in name)     # bf16 anyway, so the --mxfp4-skip entry is used
+            continue
         fused = isinstance(mod, TELayerNormColumnParallelLinear)
         if not (fused or isinstance(mod, TELinear)):
             continue
@@ -501,10 +535,17 @@ def apply_to_model(model, rule: str, recipe: str = "plain", skip=()) -> list:
     unmatched = [k for k in skip if k not in matched]
     if unmatched:
         raise ValueError(f"--mxfp4-skip: no TE linear in the decoder matches {unmatched}")
+    missing = BF16_LAYERS - {layer for layer, _ in kept}
+    if missing:
+        raise ValueError(f"MXFP4_BF16_LAYERS: no MLP in decoder layers {sorted(missing)}")
+    if kept and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
+        names = [n for _, n in kept if n.endswith(("linear_fc1", "linear_fc2"))]
+        print(f"mxfp4_emulation: kept in bf16 by MXFP4_BF16_LAYERS, {', '.join(names)}", flush=True)
     if BACKEND == "alto":
         # shared expert / dense MLP: fc1 -> SwiGLU -> fc2 on the fused kernels (as the routed experts)
         from megatron.core import mxfp4_alto
 
         fused = mxfp4_alto.fuse_dense_mlps(decoder, patched)
-        patched = patched + [f"{n} (fused SwiGLU MLP)" for n in fused]
+        gate = getattr(getattr(decoder, "config", None), "exp_learnable_gate", None) or "SwiGLU"
+        patched = patched + [f"{n} (fused MLP, {gate})" for n in fused]
     return patched

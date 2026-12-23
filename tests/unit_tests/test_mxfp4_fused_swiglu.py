@@ -63,12 +63,12 @@ def unfused(x, m, p, w1, w2):
 
 
 def fused(x, m, p, w1, w2):
-    mxfp4_alto.FUSED_SWIGLU_BWD = True
+    mxfp4_alto.FUSED_MLP_BWD = True
     return mxfp4_alto.fused_swiglu_mlp(x, m, p, w1, w2)
 
 
 def fused_fwd_only(x, m, p, w1, w2):
-    mxfp4_alto.FUSED_SWIGLU_BWD = False
+    mxfp4_alto.FUSED_MLP_BWD = False
     return mxfp4_alto.fused_swiglu_mlp(x, m, p, w1, w2)
 
 
@@ -147,7 +147,8 @@ def timed(fn, warm=5, iters=20):
 
 def main():
     res = {}
-    for name, (d, f) in {"1.5b (latent 384, expert 448)": (384, 448), "5b (latent 640, expert 704)": (640, 704)}.items():
+    for name, (d, f) in {"1.5b (latent 384, expert 448)": (384, 448), "3b (latent 512, expert 576)": (512, 576),
+                         "5b (latent 640, expert 704)": (640, 704)}.items():
         # ---- exactness, 16 experts with uneven counts (0, small, not multiples of 128)
         m = [0, 5, 37, 128, 300, 1000, 2048, 129, 64, 31, 4000, 700, 1, 255, 513, 3000]
         x, p, w1, w2, dout = operands(m, d, f, len(m))

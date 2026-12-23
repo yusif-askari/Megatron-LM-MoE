@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import sys
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -435,6 +436,13 @@ class MLP(MegatronModule):
             scale_fused = False
             if self.config.exp_learnable_gate is not None:
                 # --exp-gate exp_pglu: h = bf16(gate(y_gate) * y_value [* per_token_scale]), one rounding
+                mx = sys.modules.get("megatron.core.mxfp4_alto")
+                if mx is not None:     # --log-glu-stats on an MLP left in bf16 (MXFP4_BF16_LAYERS)
+                    site = "shared" if type(self).__name__ == "SharedExpertMLP" else "dense"
+                    mx.record_unfused_glu_stats(
+                        site, intermediate_parallel.reshape(-1, intermediate_parallel.shape[-1]),
+                        self.exp_gate, self, None,
+                    )
                 scores = per_token_scale.unsqueeze(-1) if per_token_scale is not None else None
                 lead = intermediate_parallel.shape[:-1]
                 intermediate_parallel = self.exp_gate.weighted_glu(

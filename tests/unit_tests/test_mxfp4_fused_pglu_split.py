@@ -272,11 +272,11 @@ def part_bcd():
         return emu.grouped_linear(gm.weighted_glu(y, p, m), m, w2, "alto", "alto")
 
     def fused(x, m, p, w1, w2, gm):
-        mxfp4_alto.FUSED_SWIGLU_BWD = True
+        mxfp4_alto.FUSED_MLP_BWD = True
         return mxfp4_alto.fused_swiglu_mlp(x, m, p, w1, w2, gate=gm)
 
     def fused_fwd_only(x, m, p, w1, w2, gm):
-        mxfp4_alto.FUSED_SWIGLU_BWD = False      # read in backward(); the next fused() call turns it on again
+        mxfp4_alto.FUSED_MLP_BWD = False      # read in backward(); the next fused() call turns it on again
         return mxfp4_alto.fused_swiglu_mlp(x, m, p, w1, w2, gate=gm)
 
     def padded(fn):
@@ -310,7 +310,8 @@ def part_bcd():
         return {k: {"mismatch": int((a[k].float() != b_[k].float()).sum()), "n": a[k].numel(),
                     "rel": rel(a[k], b_[k])} for k in (keys or a)}
 
-    for name, (d, f) in {"1.5b (latent 384, expert 448)": (384, 448), "5b (latent 640, expert 704)": (640, 704)}.items():
+    for name, (d, f) in {"1.5b (latent 384, expert 448)": (384, 448), "3b (latent 512, expert 576)": (512, 576),
+                         "5b (latent 640, expert 704)": (640, 704)}.items():
         r = {}
         x, p, w1, w2, dout = operands(m, d, f, len(m))
         gm = gate_module(len(m), dev)
@@ -384,7 +385,7 @@ def part_bcd():
             w2s = [w.clone().requires_grad_() for w in w2]
             emu.set_backend("alto", "alto", "alto")
             emu.new_step()
-            mxfp4_alto.FUSED_SWIGLU_BWD = True
+            mxfp4_alto.FUSED_MLP_BWD = True
             idx, src, hh, xq, xsc, w1q, w1sc, w2q, w2sc, dq, dsc, pp = kernel_operands(mt, x, p, w1, w2, dout, True)
             det = lambda *t: tuple(v.detach() for v in t)
             sp_kw = dict(spglu=det(gsp.raw_p_l, gsp.raw_p_r, gsp.b))

@@ -403,6 +403,17 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     Args:
         train_val_test_num_samples : A list containing the number of samples in train test and validation.
     """
+    # ORDERED_SAMPLES_PREFIX=<dir>/<name>: train on a dumped indexed dataset whose record i is global training
+    # sample i (the Alps runs' order; loader ordered_samples.py and README.md next to the file). Needs
+    # --dataloader-type single; the data path, split and seed arguments then have no effect on the data.
+    if os.environ.get("ORDERED_SAMPLES_PREFIX"):
+        import sys as _sys
+        _sys.path.insert(0, os.path.dirname(os.environ["ORDERED_SAMPLES_PREFIX"]))
+        from ordered_samples import OrderedSamples
+        print_rank_0(f"> training data: ordered samples {os.environ['ORDERED_SAMPLES_PREFIX']} "
+                     f"({train_val_test_num_samples[0]} samples)")
+        return OrderedSamples(os.environ["ORDERED_SAMPLES_PREFIX"], train_val_test_num_samples[0]), None, None
+
     args = get_args()
 
     config = core_gpt_dataset_config_from_args(args)

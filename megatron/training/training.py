@@ -195,6 +195,7 @@ from megatron.core.optimizer.muon_logging import (
 )
 from megatron.core.transformer.moe import router_input_logging
 from megatron.core.transformer import activation_norm_logging
+from megatron.core.transformer import glu_stats
 from megatron.core.transformer import output_logit_logging
 from megatron.core.optimizer.router_update_logging import (
     collect_router_update_stats,
@@ -1282,7 +1283,7 @@ def pretrain(
     wandb_writer = get_wandb_writer()
     if wandb_writer:
         # Add job name to the wandb config to make it easier to run more singleton dependency jobs.
-        wandb_writer.config.update({'slurm_job_name': os.getenv("SLURM_JOB_NAME", "N/A")})
+        wandb_writer.config.update({'slurm_job_name': os.getenv("SLURM_JOB_NAME", "N/A")}, allow_val_change=True)
 
     if not args.skip_train or args.perform_rl_step:
         if args.skip_train:
@@ -2097,6 +2098,12 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         # Reset force_all_reduce field.
         for model_chunk in model:
             model_chunk.force_all_reduce = False
+
+        if getattr(args, 'mxfp4_emulate', None) is not None:
+            from megatron.core import mxfp4_emulation
+
+            # MXFP4_ROW_CORR: weight-row correction, once on the step's reduced gradient
+            mxfp4_emulation.apply_weight_row_corr()
 
         from megatron.training.nan_debug import (
             nan_debug_check_grads,
@@ -3433,6 +3440,18 @@ def train(
             optimizers=[optimizer],
         )
 
+    # SAVE_INIT_CHECKPOINT=1: write the weights as initialised (iteration 0) to --save and stop. Another run
+    # starts from them with --pretrained-checkpoint. The weights are initialised with the GPU generator, which
+    # fills large tensors in a device-dependent order, so the same seed gives other weights on another GPU type.
+    if os.environ.get("SAVE_INIT_CHECKPOINT", "0") == "1" and iteration == 0 and args.save:
+        save_checkpoint_and_time(
+            iteration, model, optimizer, opt_param_scheduler,
+            num_floating_point_operations_so_far, checkpointing_context,
+            train_data_iterator=train_data_iterator,
+        )
+        print_rank_0("> SAVE_INIT_CHECKPOINT=1: saved the initial weights (iteration 0), no training step run")
+        return iteration, num_floating_point_operations_so_far
+
     # Run training iterations till done.
     buffered_rollouts = None
     while iteration < args.train_iters:
@@ -3571,6 +3590,13 @@ def train(
             max_attention_logit = None
         else:
             ft_integration.on_training_step_start()
+            if args.log_glu_stats:
+                # Gate statistics for the iteration that ends at iteration + 1 (see glu_stats.py).
+                glu_stats.begin_step(
+                    (iteration + 1) % args.glu_stats_interval == 0,
+                    args.num_layers,
+                    args.num_experts,
+                )
             log_activation_norms = activation_norm_logging.should_log(
                 iteration + 1, args.activation_norm_log_interval
             )
@@ -3661,6 +3687,8 @@ def train(
                         cuda_graph_helper.cuda_graph_set_manual_hooks()
 
         iteration += 1
+        if args.log_glu_stats and glu_stats.is_active():
+            glu_stats.reduce_and_log(iteration, get_tensorboard_writer(), get_wandb_writer())
 
         # If requested, manually register FSDP communication buffers after a short warmup.
         if (

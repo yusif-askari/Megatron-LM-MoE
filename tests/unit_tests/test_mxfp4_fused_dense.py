@@ -69,6 +69,7 @@ def main():
     res, ok = {}, True
     g = torch.Generator(device=dev).manual_seed(0)
     for name, (d, f) in {"1.5b shared expert": (768, 448), "1.5b dense MLP": (768, 1920),
+                         "3b shared expert": (1024, 576), "3b dense MLP": (1024, 2560),
                          "5b shared expert": (1280, 704)}.items():
         T = 16384
         x = torch.randn(T, d, device=dev, generator=g).bfloat16()

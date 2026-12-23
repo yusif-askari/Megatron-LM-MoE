@@ -6,11 +6,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
+import sys
 import torch
 
 from megatron.core import parallel_state, tensor_parallel, utils
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer import glu_stats
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.moe_utils import (
     MoECudaGraphPartialCaptureSignal,
@@ -424,6 +426,8 @@ class MoELayer(BaseMoELayer):
             # same order as hidden_states.reshape(-1, hidden_size).
             padding_mask = padding_mask.transpose(0, 1).bool()
         probs, routing_map = apply_module(self.router)(hidden_states, padding_mask)
+        if glu_stats.is_active():  # --log-glu-stats: expert load per layer
+            glu_stats.record_router(self.layer_number, routing_map)
         return probs, routing_map
 
     @maybe_skip_or_early_return_by_cudagraph("preprocess")
@@ -443,6 +447,10 @@ class MoELayer(BaseMoELayer):
                 # shared output, see shared_experts_latent), and its output is added in postprocess.
                 self.shared_experts.pre_forward_comm(hidden_states)
             hidden_states, _ = self.fc1_latent_proj(hidden_states)
+            mx = sys.modules.get("megatron.core.mxfp4_alto")
+            if mx is not None and mx.ROW_CORR and not mx.emu.is_bf16_module(self):     # not MXFP4_BF16_LAYERS
+                # MXFP4_ROW_CORR: routed fc1 input-gradient correction, once per token on the summed gradient
+                hidden_states = mx.latent_corr_point(hidden_states)
         hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
             hidden_states, routing_map, probs
         )

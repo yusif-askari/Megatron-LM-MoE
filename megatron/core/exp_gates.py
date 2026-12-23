@@ -22,6 +22,7 @@ exp_bglu_p{p}_c, exp_bglu_p{p}_cs, exp_pglu_c) is ported from its branch pglu-bg
 exp_xrlglu is not ported.
 """
 import itertools
+import os
 
 import torch
 import torch.nn as nn
@@ -282,6 +283,21 @@ def pglu_bwd_rows(dh, y, prob, cr, cc=None):
     return torch.cat([d_g, d_v], dim=-1), dprob, sums
 
 
+# EXP_GATE_ASYNC_COUNTS=1: the segment lengths (python ints) reach the GPU by a copy from pinned memory with
+# non_blocking=True. A tensor made with torch.tensor(list, device=gpu) is copied from pageable memory, and on ROCm
+# that copy (hipMemcpyWithStream) makes the CPU wait until the GPU has finished all queued work: two such waits per
+# micro-batch in the backward pass of a bf16 MLP with a learnable gate (repeat_interleave counts, segment_sum
+# bounds) took 156 ms per 1.5B step (job 624003, trace of rank 0). Same values; default 0 (off).
+ASYNC_COUNTS = os.environ.get("EXP_GATE_ASYNC_COUNTS", "0") == "1"
+
+
+def device_ints(values, device, dtype=torch.int64):
+    """Python ints -> 1-D tensor on device (see ASYNC_COUNTS)."""
+    if ASYNC_COUNTS and torch.device(device).type != "cpu":
+        return torch.tensor(values, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
+    return torch.tensor(values, dtype=dtype, device=device)
+
+
 def segment_sum(s, counts):
     """Sums of the rows of s [N, k] over consecutive segments of the given lengths -> [E, k] fp64,
     as differences of fp64 prefix sums (deterministic, no atomics)."""
@@ -289,7 +305,7 @@ def segment_sum(s, counts):
         return s.double().sum(0, keepdim=True)
     # prefix sums along the contiguous dim ([k, N]; ROCm's cumsum over dim 0 of [N, k] is ~70x slower)
     cs = F.pad(s.t().double().contiguous().cumsum(1), (1, 0))
-    bounds = torch.tensor([0, *itertools.accumulate(counts)], device=s.device)
+    bounds = device_ints([0, *itertools.accumulate(counts)], s.device)
     return (cs[:, bounds[1:]] - cs[:, bounds[:-1]]).t()
 
 
@@ -297,6 +313,16 @@ def pglu_param_grads(raw_p, sums):
     """dL/drho, dL/db [E] fp32 from the per-expert sums [E, 2+] (dL/dp, dL/db, ...); dp/drho = sigmoid(rho)."""
     dp, db = sums[..., 0], sums[..., 1]
     return (dp * torch.sigmoid(raw_p.double())).float(), db.float()
+
+
+# EXP_GATE_TRITON=1: the gate of the pglu family and of split pglu on bf16 MLPs runs on the Triton kernels of
+# exp_gates_triton.py (forward one kernel, backward one kernel plus segment_sum) instead of the torch.compile'd
+# functions below on per-row coefficient tables. Same formulas; default 0 (off).
+TRITON = os.environ.get("EXP_GATE_TRITON", "0") == "1"
+
+
+def _use_triton(y):
+    return TRITON and y.is_cuda
 
 
 _ONE = {}
@@ -312,7 +338,7 @@ def _rows(coef, counts, n):
     """Per-expert table [E, 9] -> per-row [N, 9] (or [1, 9] for one expert)."""
     if len(counts) == 1:
         return coef
-    return torch.repeat_interleave(coef, torch.as_tensor(counts, device=coef.device), dim=0, output_size=n)
+    return torch.repeat_interleave(coef, device_ints(counts, coef.device), dim=0, output_size=n)
 
 
 def _param_grads(tot, raw_p, b, c, need_p, need_c):
@@ -334,11 +360,15 @@ class _WeightedPGLU(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, y, prob, raw_p, b, counts, p_fixed=None, c=None):
-        g, v = torch.chunk(y, 2, dim=-1)
-        pr = prob.float() if prob is not None else _one(y.device)
-        cr = _rows(_coefficient_table(raw_p, b, p_fixed), counts, y.shape[0])
-        cc = None if c is None else _rows(c.float().unsqueeze(-1), counts, y.shape[0])
-        h = _fused(_pglu_fwd)(g, v, cr, pr, cc)
+        if _use_triton(y):
+            from megatron.core import exp_gates_triton as T
+            h = T.gate_fwd(y, prob, _coefficient_table(raw_p, b, p_fixed), counts, T.KIND_PGLU, c)
+        else:
+            g, v = torch.chunk(y, 2, dim=-1)
+            pr = prob.float() if prob is not None else _one(y.device)
+            cr = _rows(_coefficient_table(raw_p, b, p_fixed), counts, y.shape[0])
+            cc = None if c is None else _rows(c.float().unsqueeze(-1), counts, y.shape[0])
+            h = _fused(_pglu_fwd)(g, v, cr, pr, cc)
         ctx.save_for_backward(y, prob, raw_p, b, c)
         ctx.counts, ctx.p_fixed = counts, p_fixed
         return h
@@ -346,10 +376,15 @@ class _WeightedPGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dh):
         y, prob, raw_p, b, c = ctx.saved_tensors
-        pr = prob.float() if prob is not None else _one(y.device)
-        cr = _rows(_coefficient_table(raw_p, b, ctx.p_fixed), ctx.counts, y.shape[0])
-        cc = None if c is None else _rows(c.float().unsqueeze(-1), ctx.counts, y.shape[0])
-        dy, dprob, sums = pglu_bwd_rows(dh, y, pr, cr, cc)
+        if _use_triton(y):
+            from megatron.core import exp_gates_triton as T
+            dy, dprob, sums = T.gate_bwd(dh, y, prob, _coefficient_table(raw_p, b, ctx.p_fixed), ctx.counts,
+                                         T.KIND_PGLU, c, need_p=raw_p is not None and ctx.needs_input_grad[2])
+        else:
+            pr = prob.float() if prob is not None else _one(y.device)
+            cr = _rows(_coefficient_table(raw_p, b, ctx.p_fixed), ctx.counts, y.shape[0])
+            cc = None if c is None else _rows(c.float().unsqueeze(-1), ctx.counts, y.shape[0])
+            dy, dprob, sums = pglu_bwd_rows(dh, y, pr, cr, cc)
         d_raw, d_b, d_c = _param_grads(segment_sum(sums, ctx.counts), raw_p, b, c,
                                        ctx.needs_input_grad[2], ctx.needs_input_grad[6])
         dprob = dprob.to(prob.dtype).reshape(prob.shape) if prob is not None and ctx.needs_input_grad[1] else None
@@ -620,10 +655,14 @@ class _WeightedSPGLU(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, y, prob, raw_pl, raw_pr, b, counts):
-        g, v = torch.chunk(y, 2, dim=-1)
-        pr = prob.float() if prob is not None else _one(y.device)
-        cr = _rows(spglu_coefficients(raw_pl, raw_pr, b), counts, y.shape[0])
-        h = _fused(_spglu_fwd)(g, v, cr, pr)
+        if _use_triton(y):
+            from megatron.core import exp_gates_triton as T
+            h = T.gate_fwd(y, prob, spglu_coefficients(raw_pl, raw_pr, b), counts, T.KIND_SPGLU)
+        else:
+            g, v = torch.chunk(y, 2, dim=-1)
+            pr = prob.float() if prob is not None else _one(y.device)
+            cr = _rows(spglu_coefficients(raw_pl, raw_pr, b), counts, y.shape[0])
+            h = _fused(_spglu_fwd)(g, v, cr, pr)
         ctx.save_for_backward(y, prob, raw_pl, raw_pr, b)
         ctx.counts = counts
         return h
@@ -631,9 +670,14 @@ class _WeightedSPGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dh):
         y, prob, raw_pl, raw_pr, b = ctx.saved_tensors
-        pr = prob.float() if prob is not None else _one(y.device)
-        cr = _rows(spglu_coefficients(raw_pl, raw_pr, b), ctx.counts, y.shape[0])
-        dy, dprob, sums = spglu_bwd_rows(dh, y, pr, cr)
+        if _use_triton(y):
+            from megatron.core import exp_gates_triton as T
+            dy, dprob, sums = T.gate_bwd(dh, y, prob, spglu_coefficients(raw_pl, raw_pr, b), ctx.counts,
+                                         T.KIND_SPGLU)
+        else:
+            pr = prob.float() if prob is not None else _one(y.device)
+            cr = _rows(spglu_coefficients(raw_pl, raw_pr, b), ctx.counts, y.shape[0])
+            dy, dprob, sums = spglu_bwd_rows(dh, y, pr, cr)
         d_l, d_r, d_b = spglu_param_grads(raw_pl, raw_pr, b, segment_sum(sums, ctx.counts))
         dprob = dprob.to(prob.dtype).reshape(prob.shape) if prob is not None and ctx.needs_input_grad[1] else None
         return dy, dprob, d_l.to(raw_pl.dtype), d_r.to(raw_pr.dtype), d_b.to(b.dtype), None

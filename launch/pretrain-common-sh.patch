@@ -1,0 +1,13 @@
+diff --git a/launch/framework/lib/common.sh b/launch/framework/lib/common.sh
+index 4654fb5..c134016 100644
+--- a/launch/framework/lib/common.sh
++++ b/launch/framework/lib/common.sh
+@@ -49,7 +49,7 @@ set -euo pipefail
+ export APERTUS_PHASE_SBATCH_START=$(date +%s.%N)
+ 
+ # ── paths & environment (identical across every run) ─────────────────────────
+-REPO_DIR=/ritom/scratch/cscs/$USER/megatron-apertus-moe
++REPO_DIR=${REPO_DIR:-/ritom/scratch/cscs/$USER/megatron-apertus-moe}
+ # The repo root — NOT SLURM_SUBMIT_DIR, which is wherever sbatch was invoked from
+ # (submitting from a subdir like _research/launch/framework made WORKDIR the framework
+ # dir, doubling paths like $WORKDIR/_research/launch/install_python_deps.sh). Everything
